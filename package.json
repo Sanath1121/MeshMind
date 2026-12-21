@@ -1,0 +1,27 @@
+{
+  "name": "meshmind",
+  "version": "1.0.0",
+  "description": "MeshMind — Distributed Multi-Agent Project Orchestration Control Plane across Devices",
+  "type": "module",
+  "scripts": {
+    "dev:server": "node server/index.mjs",
+    "dev:web": "vite",
+    "build": "vite build",
+    "start": "node server/index.mjs",
+    "worker": "node worker/worker.mjs"
+  },
+  "dependencies": {
+    "@google/genai": "^3.12.0",
+    "express": "^5.1.0",
+    "ws": "^8.18.3"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.11",
+    "@vitejs/plugin-react": "^4.6.0",
+    "lucide-react": "^0.525.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "tailwindcss": "^4.1.11",
+    "vite": "^7.0.0"
+  }
+}
