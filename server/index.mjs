@@ -25,7 +25,7 @@ import {
   listArtifacts,
   listAudits
 } from './db.mjs';
-import { getNetworkEndpoints, getTailscaleStatus, normalizeHubUrl } from './network.mjs';
+import { getNetworkEndpoints, getTailscaleStatus, isTailscaleIp, normalizeHubUrl } from './network.mjs';
 import { planProject } from './planner.mjs';
 import { createScheduler } from './scheduler.mjs';
 import { createSupervisor } from './supervisor.mjs';
@@ -119,9 +119,18 @@ function forwardMessageToSupervisor(msg) {
   }
 }
 
+function resolveAgentIp(remoteIp, devicePayload, fallback = 'local') {
+  const cleanRemote = String(remoteIp || '').trim();
+  const isLoopback = !cleanRemote || cleanRemote === '127.0.0.1' || cleanRemote === '::1';
+  if (isLoopback && isTailscaleIp(devicePayload?.tailscaleIp)) {
+    return devicePayload.tailscaleIp.trim();
+  }
+  return cleanRemote || fallback;
+}
+
 function ensureApiSession(agent) {
   let session = apiAgentSessions.get(agent.id);
-  if (!session && agent.agent_type === 'api-agent') {
+  if (!session && !agentSockets.has(agent.id)) {
     session = { lastSeen: Date.now(), inbox: [] };
     apiAgentSessions.set(agent.id, session);
     if (agent.status === 'offline') {
@@ -132,6 +141,49 @@ function ensureApiSession(agent) {
   }
   if (session) session.lastSeen = Date.now();
   return session;
+}
+
+function buildReviewRequestPacket(supAgent, task, submittingAgent, summary, content) {
+  const project = getProject(task.project_id);
+  const taskArtifacts = listArtifacts(task.project_id).filter((a) => a.task_id === task.id);
+  return {
+    type: 'supervisor:review_request',
+    payload: {
+      project: project
+        ? { id: project.id, name: project.name, description: project.description, acceptance_criteria: project.acceptance_criteria }
+        : null,
+      task,
+      submittedBy: submittingAgent
+        ? { id: submittingAgent.id, name: submittingAgent.name, hostname: submittingAgent.device_hostname }
+        : null,
+      summary: summary || '',
+      content: content || '',
+      artifacts: taskArtifacts,
+      reviewEndpoint: `/api/agent-api/${supAgent.id}/review`
+    }
+  };
+}
+
+function deliverPendingReviewsToSupervisor(supAgent) {
+  if (!supAgent || getSetting('supervisor_agent_id', '') !== supAgent.id) return;
+  const activeProjects = listProjects().filter((p) => p.status === 'active' || p.status === 'at_risk');
+  const existingSession = apiAgentSessions.get(supAgent.id);
+  for (const proj of activeProjects) {
+    const pendingTasks = listTasks(proj.id).filter((t) => t.status === 'in_review');
+    for (const task of pendingTasks) {
+      if (
+        existingSession &&
+        existingSession.inbox.some((ev) => ev.type === 'supervisor:review_request' && ev.payload?.task?.id === task.id)
+      ) {
+        continue;
+      }
+      const submitter = task.assigned_agent_id ? getAgent(task.assigned_agent_id) : null;
+      sendToAgent(
+        supAgent.id,
+        buildReviewRequestPacket(supAgent, task, submitter, task.deliverable_summary, task.deliverable_content)
+      );
+    }
+  }
 }
 
 function routeSubmissionToRemoteSupervisor(task, submittingAgent, payload) {
@@ -167,21 +219,15 @@ function routeSubmissionToRemoteSupervisor(task, submittingAgent, payload) {
   broadcast('task:updated', updatedTask);
   broadcast('agent:updated', updatedAgent);
 
-  const project = getProject(task.project_id);
-  const taskArtifacts = listArtifacts(task.project_id).filter((a) => a.task_id === task.id);
+  // If designated Supervisor is not on a live WebSocket, ensure an inbox queue exists so the review request is not dropped
+  if (!agentSockets.has(supAgent.id) && !apiAgentSessions.has(supAgent.id)) {
+    apiAgentSessions.set(supAgent.id, { lastSeen: Date.now(), inbox: [] });
+  }
 
-  sendToAgent(supAgent.id, {
-    type: 'supervisor:review_request',
-    payload: {
-      project: project ? { id: project.id, name: project.name, description: project.description, acceptance_criteria: project.acceptance_criteria } : null,
-      task: updatedTask,
-      submittedBy: { id: submittingAgent.id, name: submittingAgent.name, hostname: submittingAgent.device_hostname },
-      summary: payload.summary || '',
-      content: payload.content || '',
-      artifacts: taskArtifacts,
-      reviewEndpoint: `/api/agent-api/${supAgent.id}/review`
-    }
-  });
+  sendToAgent(
+    supAgent.id,
+    buildReviewRequestPacket(supAgent, updatedTask, submittingAgent, payload.summary, payload.content)
+  );
 
   const notice = addMessage({
     projectId: task.project_id,
@@ -290,6 +336,7 @@ agentWss.on('connection', (ws, req, url) => {
         : ['general'];
 
       const existing = getAgent(id);
+      const resolvedIp = resolveAgentIp(remoteIp, payload.device, existing?.device_ip || 'local');
       if (existing) {
         db.prepare(
           `UPDATE agents SET name = ?, role = ?, agent_type = ?, executor_mode = ?, skills = ?,
@@ -306,7 +353,7 @@ agentWss.on('connection', (ws, req, url) => {
           payload.device?.hostname || existing.device_hostname,
           payload.device?.os || existing.device_os,
           payload.device?.arch || existing.device_arch,
-          remoteIp || existing.device_ip,
+          resolvedIp,
           Number(payload.device?.cpuUsage || 0),
           Number(payload.device?.memoryUsage || 0),
           ts,
@@ -329,7 +376,7 @@ agentWss.on('connection', (ws, req, url) => {
           payload.device?.hostname || 'remote-device',
           payload.device?.os || 'Unknown OS',
           payload.device?.arch || '',
-          remoteIp || 'local',
+          resolvedIp,
           Number(payload.device?.cpuUsage || 0),
           Number(payload.device?.memoryUsage || 0),
           ts,
@@ -364,6 +411,9 @@ agentWss.on('connection', (ws, req, url) => {
           }
         })
       );
+
+      // Replay any pending in_review deliverables if this agent is the designated Supervisor
+      deliverPendingReviewsToSupervisor(agent);
 
       // Notify other peers that a new agent joined
       broadcastToAgents({ type: 'peer:joined', payload: agent }, agent.id);
@@ -1114,6 +1164,9 @@ app.delete('/api/agents/:id', (req, res) => {
     agentSockets.delete(agent.id);
   }
   apiAgentSessions.delete(agent.id);
+  if (agent.current_task_id) {
+    scheduler.handleAgentDisconnect(agent.id, 'Removed by operator');
+  }
   db.prepare('DELETE FROM agents WHERE id = ?').run(agent.id);
   if (getSetting('supervisor_agent_id', '') === agent.id) {
     setSetting('supervisor_agent_id', '');
@@ -1150,9 +1203,11 @@ app.post('/api/agent-api/register', requireAgentApiToken, (req, res) => {
     ? payload.skills.map((s) => String(s).trim().toLowerCase()).filter(Boolean)
     : ['general'];
 
-  apiAgentSessions.set(id, { lastSeen: Date.now(), inbox: [] });
+  const existingSession = apiAgentSessions.get(id);
+  apiAgentSessions.set(id, { lastSeen: Date.now(), inbox: existingSession ? existingSession.inbox : [] });
 
   const existing = getAgent(id);
+  const resolvedIp = resolveAgentIp(remoteIp, payload.device, existing?.device_ip || '127.0.0.1');
   if (existing) {
     db.prepare(
       `UPDATE agents SET name = ?, role = ?, agent_type = ?, executor_mode = ?, skills = ?,
@@ -1170,7 +1225,7 @@ app.post('/api/agent-api/register', requireAgentApiToken, (req, res) => {
       payload.device?.hostname || existing.device_hostname,
       payload.device?.os || existing.device_os,
       payload.device?.arch || existing.device_arch,
-      remoteIp || existing.device_ip || '127.0.0.1',
+      resolvedIp,
       Number(payload.device?.cpuUsage || 12),
       Number(payload.device?.memoryUsage || 34),
       Number(payload.device?.latencyMs || 4),
@@ -1194,7 +1249,7 @@ app.post('/api/agent-api/register', requireAgentApiToken, (req, res) => {
       payload.device?.hostname || 'antigravity-api-gateway',
       payload.device?.os || 'Managed Subagent Runtime',
       payload.device?.arch || 'api',
-      remoteIp || '127.0.0.1',
+      resolvedIp,
       Number(payload.device?.cpuUsage || 12),
       Number(payload.device?.memoryUsage || 34),
       Number(payload.device?.latencyMs || 4),
@@ -1209,6 +1264,7 @@ app.post('/api/agent-api/register', requireAgentApiToken, (req, res) => {
     broadcast('settings:updated', getAllSettings({ maskSecret: true }));
   }
   broadcast('agent:updated', agent);
+  deliverPendingReviewsToSupervisor(agent);
 
   const joinAct = addActivity({
     agentId: agent.id,
@@ -1512,16 +1568,23 @@ app.post('/api/agent-api/:id/review', requireAgentApiToken, async (req, res) => 
   if (designatedSupId && designatedSupId !== supAgent.id) {
     return res.status(403).json({ error: 'Only the designated Supervisor agent can submit reviews on this Hub' });
   }
-  const { taskId, verdict = 'approved', feedback = '', planAdherence = 100 } = req.body || {};
+  const { taskId, verdict = 'approved', feedback = '', planAdherence } = req.body || {};
   if (!taskId) return res.status(400).json({ error: 'taskId is required' });
+  if (verdict !== 'approved' && verdict !== 'revision_requested') {
+    return res.status(400).json({ error: 'verdict must be "approved" or "revision_requested"' });
+  }
   const task = getTask(taskId);
   if (!task) return res.status(404).json({ error: 'Task not found' });
+  if (task.status === 'approved') {
+    return res.status(409).json({ error: `Task ${task.code} is already approved` });
+  }
 
   const workerAgent = task.assigned_agent_id ? getAgent(task.assigned_agent_id) : null;
   const reviewerLabel = `${supAgent.name} (Supervisor)`;
+  const rawScore = planAdherence !== undefined && planAdherence !== '' ? Number(planAdherence) : NaN;
 
   if (verdict === 'approved') {
-    const score = Math.max(0, Math.min(100, Number(planAdherence) || 100));
+    const score = Number.isFinite(rawScore) ? Math.max(0, Math.min(100, Math.round(rawScore))) : 100;
     const reviewNote = feedback || `Verified and approved by ${reviewerLabel}`;
     db.prepare(
       `UPDATE tasks SET status = 'approved', supervisor_verdict = 'approved', supervisor_feedback = ?,
@@ -1530,11 +1593,15 @@ app.post('/api/agent-api/:id/review', requireAgentApiToken, async (req, res) => 
     ).run(reviewNote, score, `Approved by ${reviewerLabel}`, `Reviewed by remote Supervisor ${supAgent.name}`, nowIso(), nowIso(), task.id);
 
     if (workerAgent) {
-      db.prepare(
-        `UPDATE agents SET status = CASE WHEN status = 'offline' THEN 'offline' ELSE 'online' END,
-         current_task_id = NULL, current_action = ?, current_method = 'Idle — ready for next scheduled task',
-         current_progress = 0, tasks_completed = tasks_completed + 1 WHERE id = ?`
-      ).run(`Standing by (completed ${task.code})`, workerAgent.id);
+      if (workerAgent.current_task_id === task.id) {
+        db.prepare(
+          `UPDATE agents SET status = CASE WHEN status = 'offline' THEN 'offline' ELSE 'online' END,
+           current_task_id = NULL, current_action = ?, current_method = 'Idle — ready for next scheduled task',
+           current_progress = 0, tasks_completed = tasks_completed + 1 WHERE id = ?`
+        ).run(`Standing by (completed ${task.code})`, workerAgent.id);
+      } else {
+        db.prepare(`UPDATE agents SET tasks_completed = tasks_completed + 1 WHERE id = ?`).run(workerAgent.id);
+      }
       broadcast('agent:updated', getAgent(workerAgent.id));
     }
 
@@ -1599,7 +1666,7 @@ app.post('/api/agent-api/:id/review', requireAgentApiToken, async (req, res) => 
   }
 
   const nextRev = (task.revision_count || 0) + 1;
-  const revScore = Math.max(0, Math.min(100, Number(planAdherence) || 68));
+  const revScore = Number.isFinite(rawScore) ? Math.max(0, Math.min(100, Math.round(rawScore))) : 68;
   const revFeedback = feedback || `${reviewerLabel} requested revisions.`;
   db.prepare(
     `UPDATE tasks SET status = 'revision_requested', supervisor_verdict = 'revision_requested',
@@ -1639,7 +1706,8 @@ app.post('/api/agent-api/:id/review', requireAgentApiToken, async (req, res) => 
 
   if (workerAgent) {
     db.prepare(
-      `UPDATE agents SET status = 'working', current_action = ?, current_method = ?, current_progress = 70 WHERE id = ?`
+      `UPDATE agents SET status = CASE WHEN status = 'offline' THEN 'offline' ELSE 'working' END,
+       current_action = ?, current_method = ?, current_progress = 70 WHERE id = ?`
     ).run(`Revising ${task.code} per ${supAgent.name}`, revFeedback.slice(0, 140), workerAgent.id);
     broadcast('agent:updated', getAgent(workerAgent.id));
     sendToAgent(workerAgent.id, {
@@ -1732,6 +1800,13 @@ app.patch('/api/settings', (req, res) => {
       normalizedPublicUrl = normalizeHubUrl(req.body.public_hub_url, PORT);
     } catch (err) {
       return res.status(400).json({ error: err.message });
+    }
+  }
+
+  if (req.body.supervisor_agent_id !== undefined) {
+    const supId = String(req.body.supervisor_agent_id || '').trim();
+    if (supId && !getAgent(supId)) {
+      return res.status(400).json({ error: `Supervisor agent "${supId}" not found` });
     }
   }
 

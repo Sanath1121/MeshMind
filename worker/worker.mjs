@@ -104,8 +104,12 @@ function detectLocalTailscaleIp() {
 }
 
 const HUB_URL = normalizeHubUrl(args.hub || process.env.MESHMIND_HUB || 'http://127.0.0.1:4800');
-const HUB_HOSTNAME = new URL(HUB_URL).hostname;
+const PARSED_HUB_URL = new URL(HUB_URL);
+const HUB_HOSTNAME = PARSED_HUB_URL.hostname;
+const HUB_EFFECTIVE_PORT = PARSED_HUB_URL.port || (PARSED_HUB_URL.protocol === 'https:' ? '443' : '80');
 const IS_TAILSCALE_HUB = isTailscaleIp(HUB_HOSTNAME) || /\.ts\.net$/i.test(HUB_HOSTNAME);
+const HEARTBEAT_INTERVAL_MS = Math.max(200, Number(process.env.MESHMIND_HEARTBEAT_MS) || 5000);
+const PONG_TIMEOUT_MS = Math.max(500, Number(process.env.MESHMIND_PONG_TIMEOUT_MS) || 25000);
 const LOCAL_TAILSCALE_IP = detectLocalTailscaleIp();
 const TOKEN = args.token || process.env.MESHMIND_TOKEN || '';
 const DESIGNATE_SUPERVISOR = Boolean(args.supervisor);
@@ -592,9 +596,11 @@ function connect() {
   console.log(
     `[${AGENT_NAME}] Connecting to MeshMind Hub at ${HUB_URL} (${transportTag}, mode=${RESOLVED_MODE}${DESIGNATE_SUPERVISOR ? ', supervisor=true' : ''})...`
   );
-  ws = new WebSocket(WS_URL);
+  const currentWs = new WebSocket(WS_URL);
+  ws = currentWs;
 
-  ws.addEventListener('open', () => {
+  currentWs.addEventListener('open', () => {
+    if (ws !== currentWs) return;
     reconnectAttempt = 0;
     printedTailscaleHint = false;
     lastPongAt = Date.now();
@@ -619,10 +625,16 @@ function connect() {
 
     if (heartbeatTimer) clearInterval(heartbeatTimer);
     heartbeatTimer = setInterval(() => {
-      if (Date.now() - lastPongAt > 25000) {
-        console.warn(`[${AGENT_NAME}] Hub heartbeat timed out (>25s). Reconnecting...`);
+      if (ws !== currentWs) {
+        clearInterval(heartbeatTimer);
+        return;
+      }
+      if (Date.now() - lastPongAt > PONG_TIMEOUT_MS) {
+        console.warn(`[${AGENT_NAME}] Hub heartbeat timed out (>${Math.round(PONG_TIMEOUT_MS / 1000)}s). Reconnecting...`);
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
         try {
-          ws.close(4008, 'Heartbeat timeout');
+          currentWs.close(4008, 'Heartbeat timeout');
         } catch {
           // ignore
         }
@@ -630,10 +642,11 @@ function connect() {
       }
       const stats = getTelemetry();
       send('agent:heartbeat', { ...stats, sentAt: Date.now() });
-    }, 5000);
+    }, HEARTBEAT_INTERVAL_MS);
   });
 
-  ws.addEventListener('message', (event) => {
+  currentWs.addEventListener('message', (event) => {
+    if (ws !== currentWs) return;
     let packet;
     try {
       packet = JSON.parse(typeof event.data === 'string' ? event.data : event.data.toString());
@@ -683,8 +696,12 @@ function connect() {
     }
   });
 
-  ws.addEventListener('close', (ev) => {
-    if (heartbeatTimer) clearInterval(heartbeatTimer);
+  currentWs.addEventListener('close', (ev) => {
+    if (ws !== currentWs) return;
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
     if (ev.code === 4001) {
       console.error(`[${AGENT_NAME}] Authentication failed (invalid join token). Exiting.`);
       process.exit(1);
@@ -696,7 +713,7 @@ function connect() {
     if (IS_TAILSCALE_HUB && !printedTailscaleHint) {
       printedTailscaleHint = true;
       console.log(
-        `[${AGENT_NAME}] Tailscale tip: verify tunnel with "tailscale ping ${HUB_HOSTNAME}" and confirm TCP port ${new URL(HUB_URL).port || '4800'} is allowed on the Hub host firewall.`
+        `[${AGENT_NAME}] Tailscale tip: verify tunnel with "tailscale ping ${HUB_HOSTNAME}" and confirm TCP port ${HUB_EFFECTIVE_PORT} is allowed on the Hub host firewall.`
       );
     }
     const waitMs = Math.min(15000, 1500 * Math.pow(1.5, reconnectAttempt++));
@@ -704,7 +721,7 @@ function connect() {
     setTimeout(connect, waitMs);
   });
 
-  ws.addEventListener('error', () => {
+  currentWs.addEventListener('error', () => {
     // close handler will retry
   });
 }

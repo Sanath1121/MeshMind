@@ -67,8 +67,23 @@ export default function BrowserAgentPage() {
     setErrorMsg('');
     disconnect();
 
-    const ws = new WebSocket(getAgentWsUrl(token, hubUrl));
+    let wsUrl;
+    try {
+      wsUrl = getAgentWsUrl(token, hubUrl);
+    } catch (err) {
+      setErrorMsg(err.message);
+      return;
+    }
+
+    let ws;
+    try {
+      ws = new WebSocket(wsUrl);
+    } catch (err) {
+      setErrorMsg(`Could not open WebSocket to ${hubUrl}: ${err.message}`);
+      return;
+    }
     wsRef.current = ws;
+    let registered = false;
 
     ws.onopen = () => {
       const ua = navigator.userAgent;
@@ -117,6 +132,7 @@ export default function BrowserAgentPage() {
       const { type, payload = {} } = pkt;
 
       if (type === 'agent:registered') {
+        registered = true;
         setConnected(true);
         setAgentInfo(payload.agent);
         setPeers(payload.peers || []);
@@ -152,11 +168,25 @@ export default function BrowserAgentPage() {
       }
     };
 
+    ws.onerror = () => {
+      if (!registered) {
+        setErrorMsg(
+          `Could not reach MeshMind Hub at ${hubUrl}. Verify Tailscale connectivity (tailscale ping) and ensure TCP port 4800 is open in the Hub firewall.`
+        );
+      }
+    };
+
     ws.onclose = (ev) => {
       if (hbRef.current) clearInterval(hbRef.current);
       setConnected(false);
       if (ev.code === 4001) {
         setErrorMsg('Invalid Hub Join Token. Copy the token from Connect Devices in Mission Control.');
+      } else if (!registered && ev.code !== 1000) {
+        setErrorMsg(
+          (prev) =>
+            prev ||
+            `Connection to ${hubUrl} closed before registration (code ${ev.code}). Check Tailscale tunnel & Hub firewall.`
+        );
       }
     };
   }

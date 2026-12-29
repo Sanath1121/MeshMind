@@ -6,13 +6,16 @@ import path from 'node:path';
 import net from 'node:net';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { WebSocketServer } from 'ws';
 import {
   isTailscaleIp,
   isPrivateLanIp,
   classifyInterface,
   normalizeHubUrl,
-  getNetworkEndpoints
+  getNetworkEndpoints,
+  getTailscaleStatus
 } from '../server/network.mjs';
+import { normalizeClientHubUrl, getAgentWsUrl } from '../src/api.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.join(__dirname, '..');
@@ -89,11 +92,107 @@ test('isPrivateLanIp & classifyInterface distinguish Tailscale vs LAN vs other',
   assert.equal(isPrivateLanIp('172.31.255.1'), true);
   assert.equal(isPrivateLanIp('172.32.0.1'), false);
   assert.equal(isPrivateLanIp('100.88.12.5'), false);
+  assert.equal(isPrivateLanIp('10.999.999.999'), false);
+  assert.equal(isPrivateLanIp('192.168.abc.1'), false);
+  assert.equal(isPrivateLanIp('192.168.1'), false);
+  assert.equal(isPrivateLanIp(null), false);
 
   assert.equal(classifyInterface('Tailscale', '100.88.12.5'), 'tailscale');
   assert.equal(classifyInterface('utun4', '100.101.2.3'), 'tailscale');
   assert.equal(classifyInterface('Wi-Fi', '192.168.1.25'), 'lan');
   assert.equal(classifyInterface('Ethernet', '203.0.113.5'), 'other');
+});
+
+test('getTailscaleStatus parses tailscale status --json, ip -4 fallback, and CLI-absent fallback', async () => {
+  const sampleStatusJson = JSON.stringify({
+    BackendState: 'Running',
+    TailscaleIPs: [],
+    Self: {
+      DNSName: 'jaswanth-laptop.tail9a2b.ts.net.',
+      TailscaleIPs: ['100.88.12.5', 'fd7a:115c:a1e0::1']
+    },
+    Peer: {
+      p1: {
+        HostName: 'sanath-laptop',
+        DNSName: 'sanath-laptop.tail9a2b.ts.net.',
+        TailscaleIPs: ['100.88.12.9'],
+        Online: true,
+        CurAddr: '203.0.113.10:41641',
+        Relay: 'bom'
+      },
+      p2: {
+        HostName: 'umesh-laptop',
+        DNSName: 'umesh-laptop.tail9a2b.ts.net.',
+        TailscaleIPs: ['100.88.12.14'],
+        Online: false,
+        CurAddr: '',
+        Relay: 'blr'
+      }
+    }
+  });
+
+  const okStatus = await getTailscaleStatus(4800, {
+    networkInterfaces: {},
+    execFile: async (_bin, args) => {
+      assert.deepEqual(args, ['status', '--json']);
+      return { stdout: sampleStatusJson };
+    }
+  });
+  assert.equal(okStatus.cliInstalled, true);
+  assert.equal(okStatus.running, true);
+  assert.equal(okStatus.tailscaleIp, '100.88.12.5');
+  assert.equal(okStatus.tailscaleUrl, 'http://100.88.12.5:4800');
+  assert.equal(okStatus.magicDnsName, 'jaswanth-laptop.tail9a2b.ts.net');
+  assert.equal(okStatus.magicDnsUrl, 'http://jaswanth-laptop.tail9a2b.ts.net:4800');
+  assert.equal(okStatus.onlinePeers, 1);
+  assert.equal(okStatus.peers.length, 2);
+  assert.equal(okStatus.peers[0].direct, true);
+  assert.equal(okStatus.peers[1].direct, false);
+
+  // Fallback to `tailscale ip -4` when `status --json` fails
+  const ipFallback = await getTailscaleStatus(4900, {
+    networkInterfaces: {},
+    execFile: async (_bin, args) => {
+      if (args[0] === 'status') throw new Error('restricted');
+      return { stdout: '100.99.4.7\n' };
+    }
+  });
+  assert.equal(ipFallback.cliInstalled, true);
+  assert.equal(ipFallback.running, true);
+  assert.equal(ipFallback.tailscaleIp, '100.99.4.7');
+  assert.equal(ipFallback.tailscaleUrl, 'http://100.99.4.7:4900');
+
+  // Graceful fallback to OS interface when CLI missing
+  const osFallback = await getTailscaleStatus(4800, {
+    networkInterfaces: {
+      Tailscale: [{ address: '100.77.3.2', family: 'IPv4', internal: false }]
+    },
+    execFile: async () => {
+      const err = new Error('not found');
+      err.code = 'ENOENT';
+      throw err;
+    }
+  });
+  assert.equal(osFallback.cliInstalled, false);
+  assert.equal(osFallback.tailscaleIp, '100.77.3.2');
+  assert.equal(osFallback.backendState, 'Detected via OS interface');
+});
+
+test('Client api.js URL helpers normalize Tailscale IPs and reject invalid Hub URLs', () => {
+  const prevWindow = globalThis.window;
+  globalThis.window = { location: { protocol: 'http:', host: '127.0.0.1:4800' } };
+  try {
+    assert.equal(normalizeClientHubUrl('100.88.12.5', 4800), 'http://100.88.12.5:4800');
+    assert.equal(normalizeClientHubUrl('https://mesh.tail.ts.net/', 4800), 'https://mesh.tail.ts.net');
+    assert.equal(normalizeClientHubUrl('ftp://100.88.12.5:4800', 4800), '');
+
+    assert.equal(getAgentWsUrl('mm_tok', '100.88.12.5'), 'ws://100.88.12.5:4800/ws/agent?token=mm_tok');
+    assert.equal(getAgentWsUrl('mm_tok', 'https://mesh.tail.ts.net'), 'wss://mesh.tail.ts.net/ws/agent?token=mm_tok');
+    assert.equal(getAgentWsUrl('mm_tok', ''), 'ws://127.0.0.1:4800/ws/agent?token=mm_tok');
+    assert.throws(() => getAgentWsUrl('mm_tok', 'ftp://100.88.12.5:4800'), /Invalid Hub URL/);
+  } finally {
+    globalThis.window = prevWindow;
+  }
 });
 
 test('normalizeHubUrl handles bare Tailscale IPs, ports, MagicDNS, HTTPS, empty, and invalid inputs', () => {
@@ -254,6 +353,13 @@ test('Live Hub integration: Tailscale settings, 3-laptop Supervisor workflow, an
   assert.equal(clearTsRes.status, 200);
   assert.equal(clearTsRes.data.settings.public_hub_url, '');
 
+  // Ghost supervisor_agent_id is rejected
+  const ghostSupRes = await api(baseUrl, '/api/settings', {
+    method: 'PATCH',
+    body: { supervisor_agent_id: 'agt_nonexistent' }
+  });
+  assert.equal(ghostSupRes.status, 400);
+
   // 3. Token enforcement on /api/agent-api/*
   const unauth = await api(baseUrl, '/api/agent-api/register', {
     method: 'POST',
@@ -270,12 +376,14 @@ test('Live Hub integration: Tailscale settings, 3-laptop Supervisor workflow, an
       id: 'agt_jaswanth_sup',
       name: 'Jaswanth-Supervisor',
       role: 'Team Supervisor',
+      agentType: 'supervisor',
       skills: ['planning', 'architecture', 'review', 'qa'],
       designateSupervisor: true,
-      device: { hostname: 'jaswanth-laptop', os: 'Windows 11' }
+      device: { hostname: 'jaswanth-laptop', os: 'Windows 11', tailscaleIp: '100.88.12.5' }
     }
   });
   assert.equal(supReg.status, 201);
+  assert.equal(supReg.data.agent.device_ip, '100.88.12.5', 'Loopback registration should prefer reported Tailscale IP');
 
   const settingsAfterSup = await api(baseUrl, '/api/settings');
   assert.equal(settingsAfterSup.data.settings.supervisor_agent_id, 'agt_jaswanth_sup');
@@ -364,24 +472,61 @@ test('Live Hub integration: Tailscale settings, 3-laptop Supervisor workflow, an
   });
   assert.equal(forbiddenAssign.status, 403);
 
-  // 9. Designated Supervisor requests revision -> worker gets task:revision
+  // 8b. Invalid verdict is rejected with 400 (never silently coerced to revision)
+  const badVerdict = await api(baseUrl, '/api/agent-api/agt_jaswanth_sup/review', {
+    method: 'POST',
+    token,
+    body: { taskId: assignedTask.id, verdict: 'bogus_verdict' }
+  });
+  assert.equal(badVerdict.status, 400);
+
+  // 9. Designated Supervisor requests revision with planAdherence: 0 -> preserves 0 & worker gets task:revision
   const revRes = await api(baseUrl, '/api/agent-api/agt_jaswanth_sup/review', {
     method: 'POST',
     token,
     body: {
       taskId: assignedTask.id,
       verdict: 'revision_requested',
-      planAdherence: 70,
+      planAdherence: 0,
       feedback: 'Add concrete API contract section'
     }
   });
   assert.equal(revRes.status, 200);
   assert.equal(revRes.data.task.status, 'revision_requested');
+  assert.equal(revRes.data.task.plan_adherence, 0);
 
   const devPoll = await api(baseUrl, `/api/agent-api/${assignedDevId}/poll`, { token });
   assert.ok(devPoll.data.events.some((e) => e.type === 'task:revision' && e.payload.feedback.includes('API contract')));
 
-  // 10. Dev re-submits -> Supervisor approves -> downstream handoff + tasks unlocked
+  // 9b. Realistic Tailscale scenario: worker submits (in_review), goes offline, Supervisor requests revision -> worker stays 'offline'
+  const submitBeforeOffline = await api(baseUrl, `/api/agent-api/${assignedDevId}/submit`, {
+    method: 'POST',
+    token,
+    body: { taskId: assignedTask.id, summary: 'Second draft before sleep', content: '# Draft 2' }
+  });
+  assert.equal(submitBeforeOffline.status, 200);
+  await api(baseUrl, `/api/agent-api/${assignedDevId}/disconnect`, { method: 'POST', token });
+
+  const revOfflineRes = await api(baseUrl, '/api/agent-api/agt_jaswanth_sup/review', {
+    method: 'POST',
+    token,
+    body: {
+      taskId: assignedTask.id,
+      verdict: 'revision_requested',
+      planAdherence: 55,
+      feedback: 'Second revision while worker offline'
+    }
+  });
+  assert.equal(revOfflineRes.status, 200);
+  const bootWhileOffline = await api(baseUrl, '/api/bootstrap');
+  const devWhileOffline = bootWhileOffline.data.agents.find((a) => a.id === assignedDevId);
+  assert.equal(devWhileOffline.status, 'offline', 'Revision request must keep an offline worker marked offline');
+
+  // Reconnect worker via heartbeat (also verifies ensureApiSession restores offline session)
+  const hbRestore = await api(baseUrl, `/api/agent-api/${assignedDevId}/heartbeat`, { method: 'POST', token, body: {} });
+  assert.equal(hbRestore.status, 200);
+
+  // 10. Dev re-submits -> Supervisor approves -> duplicate approval returns 409 (no double-count)
   const submit2 = await api(baseUrl, `/api/agent-api/${assignedDevId}/submit`, {
     method: 'POST',
     token,
@@ -406,11 +551,41 @@ test('Live Hub integration: Tailscale settings, 3-laptop Supervisor workflow, an
   assert.equal(approveRes.status, 200);
   assert.equal(approveRes.data.task.status, 'approved');
 
+  const doubleApproveRes = await api(baseUrl, '/api/agent-api/agt_jaswanth_sup/review', {
+    method: 'POST',
+    token,
+    body: {
+      taskId: assignedTask.id,
+      verdict: 'approved',
+      planAdherence: 100
+    }
+  });
+  assert.equal(doubleApproveRes.status, 409);
+
+  const bootAfterApprove = await api(baseUrl, '/api/bootstrap');
+  const completedDev = bootAfterApprove.data.agents.find((a) => a.id === assignedDevId);
+  assert.equal(completedDev.tasks_completed, 1, 'Duplicate approval must not inflate tasks_completed');
+
   const prjAfterApprove = await api(baseUrl, `/api/projects/${projectId}`);
   assert.ok(
     prjAfterApprove.data.messages.some((m) => m.kind === 'handoff' && m.task_id === assignedTask.id),
     'Expected downstream handoff message after remote Supervisor approval'
   );
+
+  // 10b. Deleting an agent with an active task cleanly triggers failover instead of orphaning the task
+  const nextActiveTask = await waitUntil(async () => {
+    const p = await api(baseUrl, `/api/projects/${projectId}`);
+    return p.data.tasks.find((t) => (t.status === 'assigned' || t.status === 'in_progress') && t.assigned_agent_id);
+  });
+  const doomedAgentId = nextActiveTask.assigned_agent_id;
+  // Pause project so autoDispatch doesn't immediately reassign before we assert 'ready'
+  await api(baseUrl, `/api/projects/${projectId}`, { method: 'PATCH', body: { status: 'paused' } });
+  const delWorker = await api(baseUrl, `/api/agents/${doomedAgentId}`, { method: 'DELETE' });
+  assert.equal(delWorker.status, 200);
+  const prjAfterWorkerDel = await api(baseUrl, `/api/projects/${projectId}`);
+  const orphanedCheck = prjAfterWorkerDel.data.tasks.find((t) => t.id === nextActiveTask.id);
+  assert.equal(orphanedCheck.status, 'ready');
+  assert.equal(orphanedCheck.assigned_agent_id, null);
 
   // 11. Deleting designated Supervisor clears supervisor_agent_id cleanly
   const delSup = await api(baseUrl, '/api/agents/agt_jaswanth_sup', { method: 'DELETE' });
@@ -418,7 +593,19 @@ test('Live Hub integration: Tailscale settings, 3-laptop Supervisor workflow, an
   const settingsAfterDel = await api(baseUrl, '/api/settings');
   assert.equal(settingsAfterDel.data.settings.supervisor_agent_id, '');
 
-  // 12. Real WebSocket worker.mjs with bare host:port & --supervisor flag
+  // 12. Real WebSocket worker.mjs with bare host:port & --supervisor flag + pending review replay
+  await api(baseUrl, `/api/projects/${projectId}`, { method: 'PATCH', body: { status: 'active' } });
+  // Put a task into in_review before WS supervisor connects
+  const remainingDev = (await api(baseUrl, '/api/bootstrap')).data.agents.find((a) => a.status !== 'offline');
+  await api(baseUrl, `/api/tasks/${orphanedCheck.id}/assign`, { method: 'POST', body: { agentId: remainingDev.id } });
+  await api(baseUrl, '/api/settings', { method: 'PATCH', body: { auto_review: 'false' } });
+  await api(baseUrl, `/api/agent-api/${remainingDev.id}/submit`, {
+    method: 'POST',
+    token,
+    body: { taskId: orphanedCheck.id, summary: 'Pending review before supervisor connects', content: '# Pending' }
+  });
+
+  let workerStdout = '';
   const workerProc = spawn(
     process.execPath,
     [
@@ -435,6 +622,9 @@ test('Live Hub integration: Tailscale settings, 3-laptop Supervisor workflow, an
     ],
     { cwd: ROOT_DIR, stdio: ['ignore', 'pipe', 'pipe'] }
   );
+  workerProc.stdout.on('data', (c) => {
+    workerStdout += c.toString();
+  });
   childProcs.push(workerProc);
 
   const wsAgent = await waitUntil(async () => {
@@ -445,6 +635,9 @@ test('Live Hub integration: Tailscale settings, 3-laptop Supervisor workflow, an
 
   const settingsAfterWsSup = await api(baseUrl, '/api/settings');
   assert.equal(settingsAfterWsSup.data.settings.supervisor_agent_id, wsAgent.id);
+
+  await waitUntil(() => workerStdout.includes('[SUPERVISOR REVIEW REQUEST]'));
+  assert.match(workerStdout, /Pending review before supervisor connects/);
 
   // 13. Invalid --hub protocol in worker.mjs exits non-zero cleanly
   const badWorkerExit = await new Promise((resolve) => {
@@ -460,4 +653,49 @@ test('Live Hub integration: Tailscale settings, 3-laptop Supervisor workflow, an
   });
   assert.equal(badWorkerExit.code, 1);
   assert.match(badWorkerExit.stderr, /Invalid --hub protocol/);
+});
+
+test('worker.mjs pong-timeout watchdog reconnects cleanly when Hub blackholes heartbeats', async (t) => {
+  const port = await getFreePort();
+  let connectionCount = 0;
+  const wss = new WebSocketServer({ host: '127.0.0.1', port });
+
+  wss.on('connection', (ws) => {
+    connectionCount++;
+    ws.on('message', (raw) => {
+      const pkt = JSON.parse(raw.toString());
+      if (pkt.type === 'agent:register') {
+        ws.send(JSON.stringify({ type: 'agent:registered', payload: { agent: { id: 'agt_watchdog' }, peers: [] } }));
+      }
+      // Intentionally do NOT reply with 'pong' to agent:heartbeat to simulate Tailscale/NAT blackhole
+    });
+  });
+
+  t.after(() => {
+    wss.close();
+  });
+
+  let stderr = '';
+  const proc = spawn(
+    process.execPath,
+    [path.join(ROOT_DIR, 'worker', 'worker.mjs'), '--hub', `127.0.0.1:${port}`, '--token', 'tok', '--name', 'Watchdog-Node'],
+    {
+      cwd: ROOT_DIR,
+      env: {
+        ...process.env,
+        MESHMIND_HEARTBEAT_MS: '250',
+        MESHMIND_PONG_TIMEOUT_MS: '600'
+      },
+      stdio: ['ignore', 'pipe', 'pipe']
+    }
+  );
+  proc.stderr.on('data', (c) => {
+    stderr += c.toString();
+  });
+  t.after(() => {
+    if (!proc.killed) proc.kill();
+  });
+
+  await waitUntil(() => connectionCount >= 2 && stderr.includes('Hub heartbeat timed out'), 8000, 100);
+  assert.ok(connectionCount >= 2, 'Expected worker to reconnect after heartbeat pong timeout');
 });

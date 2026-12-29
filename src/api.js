@@ -34,13 +34,46 @@ export function normalizeClientHubUrl(rawUrl, defaultPort = 4800) {
 }
 
 export function getAgentWsUrl(token, hubUrl = '') {
-  const normalized = normalizeClientHubUrl(hubUrl);
-  if (normalized) {
+  const trimmed = String(hubUrl || '').trim();
+  if (trimmed) {
+    const normalized = normalizeClientHubUrl(trimmed);
+    if (!normalized) {
+      throw new Error(`Invalid Hub URL "${trimmed}". Use http://100.x.y.z:4800 or a bare Tailscale/LAN IP.`);
+    }
     const wsBase = normalized.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
     return `${wsBase}/ws/agent?token=${encodeURIComponent(token || '')}`;
   }
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   return `${proto}//${window.location.host}/ws/agent?token=${encodeURIComponent(token || '')}`;
+}
+
+export async function copyToClipboard(text) {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to legacy execCommand fallback (plain HTTP LAN/Tailscale origins)
+    }
+  }
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.top = '-9999px';
+  textarea.style.left = '-9999px';
+  document.body.appendChild(textarea);
+  textarea.select();
+  let ok = false;
+  try {
+    ok = document.execCommand('copy');
+  } finally {
+    document.body.removeChild(textarea);
+  }
+  if (!ok) {
+    throw new Error('Clipboard copy blocked by browser — select and copy manually');
+  }
+  return true;
 }
 
 export function formatTime(iso) {

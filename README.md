@@ -32,7 +32,7 @@ Give MeshMind a project goal and context — it decomposes the project into a **
 | [docs/AUTOPILOT_INTEGRATION.md](./docs/AUTOPILOT_INTEGRATION.md) | Guide for using MeshMind with `autopilot-ai` + `ntfy` across a 4-person team |
 | [SECURITY.md](./SECURITY.md) | Join token auth, LAN vs. Tailscale/VPN guidance, API key & CLI execution safety |
 | [CONTRIBUTING.md](./CONTRIBUTING.md) | Local development setup, folder layout, verification checklist |
-| [CHANGELOG.md](./CHANGELOG.md) | Version history (`v1.0.0`) |
+| [CHANGELOG.md](./CHANGELOG.md) | Version history (`v1.1.0`) |
 
 ---
 

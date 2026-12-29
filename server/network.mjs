@@ -1,27 +1,35 @@
 import os from 'node:os';
+import fs from 'node:fs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
+
+function parseIpv4(ip) {
+  if (typeof ip !== 'string') return null;
+  const parts = ip.trim().split('.');
+  if (parts.length !== 4) return null;
+  const nums = parts.map((p) => (/^\d+$/.test(p) ? Number(p) : -1));
+  if (nums.some((n) => n < 0 || n > 255)) return null;
+  return nums;
+}
 
 /**
  * Checks whether an IPv4 address falls in the RFC 6598 CGNAT range (100.64.0.0/10)
  * used by Tailscale (100.64.0.0 – 100.127.255.255).
  */
 export function isTailscaleIp(ip) {
-  if (typeof ip !== 'string') return false;
-  const parts = ip.trim().split('.');
-  if (parts.length !== 4) return false;
-  const nums = parts.map((p) => (/^\d+$/.test(p) ? Number(p) : -1));
-  if (nums.some((n) => n < 0 || n > 255)) return false;
+  const nums = parseIpv4(ip);
+  if (!nums) return false;
   return nums[0] === 100 && nums[1] >= 64 && nums[1] <= 127;
 }
 
 export function isPrivateLanIp(ip) {
-  if (typeof ip !== 'string') return false;
-  if (ip.startsWith('192.168.')) return true;
-  if (ip.startsWith('10.')) return true;
-  return /^172\.(1[6-9]|2\d|3[0-1])\./.test(ip);
+  const nums = parseIpv4(ip);
+  if (!nums) return false;
+  if (nums[0] === 192 && nums[1] === 168) return true;
+  if (nums[0] === 10) return true;
+  return nums[0] === 172 && nums[1] >= 16 && nums[1] <= 31;
 }
 
 export function classifyInterface(name, address) {
@@ -145,11 +153,34 @@ export function getNetworkEndpoints(port = 4800, options = {}) {
   };
 }
 
+function resolveTailscaleBinary() {
+  if (process.platform === 'win32') {
+    const winDefault = 'C:\\Program Files\\Tailscale\\tailscale.exe';
+    if (fs.existsSync(winDefault)) return winDefault;
+  }
+  return 'tailscale';
+}
+
+async function runTailscaleCli(args, timeout, execFn) {
+  try {
+    return await execFn('tailscale', args, { timeout, windowsHide: true });
+  } catch (err) {
+    if (err && err.code === 'ENOENT' && execFn === execFileAsync) {
+      const altBin = resolveTailscaleBinary();
+      if (altBin !== 'tailscale') {
+        return await execFn(altBin, args, { timeout, windowsHide: true });
+      }
+    }
+    throw err;
+  }
+}
+
 /**
  * Probes local Tailscale CLI (`tailscale status --json` / `tailscale ip -4`) without throwing.
  * Falls back gracefully to OS network interface detection if CLI is not on PATH.
  */
 export async function getTailscaleStatus(port = 4800, options = {}) {
+  const execFn = options.execFile || execFileAsync;
   const net = getNetworkEndpoints(port, options);
   const result = {
     cliInstalled: false,
@@ -166,16 +197,16 @@ export async function getTailscaleStatus(port = 4800, options = {}) {
   };
 
   try {
-    const { stdout } = await execFileAsync('tailscale', ['status', '--json'], {
-      timeout: 2500,
-      windowsHide: true
-    });
+    const { stdout } = await runTailscaleCli(['status', '--json'], 2500, execFn);
     const parsed = JSON.parse(stdout || '{}');
     result.cliInstalled = true;
     result.backendState = parsed.BackendState || 'Unknown';
     result.running = result.backendState === 'Running';
 
-    const selfIps = Array.isArray(parsed.TailscaleIPs) ? parsed.TailscaleIPs : parsed.Self?.TailscaleIPs || [];
+    const selfIps = [
+      ...(Array.isArray(parsed.TailscaleIPs) ? parsed.TailscaleIPs : []),
+      ...(Array.isArray(parsed.Self?.TailscaleIPs) ? parsed.Self.TailscaleIPs : [])
+    ];
     const ipv4 = selfIps.find((ip) => isTailscaleIp(ip)) || net.tailscaleIp;
     if (ipv4) {
       result.tailscaleIp = ipv4;
@@ -193,7 +224,7 @@ export async function getTailscaleStatus(port = 4800, options = {}) {
     result.peers = peerMap.slice(0, 12).map((p) => ({
       hostname: p.HostName || '',
       dnsName: String(p.DNSName || '').replace(/\.$/, ''),
-      ip: (p.TailscaleIPs || []).find((ip) => isTailscaleIp(ip)) || '',
+      ip: (Array.isArray(p.TailscaleIPs) ? p.TailscaleIPs : []).find((ip) => isTailscaleIp(ip)) || '',
       online: Boolean(p.Online),
       direct: Boolean(p.CurAddr),
       relay: p.Relay || ''
@@ -203,10 +234,7 @@ export async function getTailscaleStatus(port = 4800, options = {}) {
   } catch {
     // Fallback: try `tailscale ip -4` in case status --json is restricted
     try {
-      const { stdout } = await execFileAsync('tailscale', ['ip', '-4'], {
-        timeout: 2000,
-        windowsHide: true
-      });
+      const { stdout } = await runTailscaleCli(['ip', '-4'], 2000, execFn);
       const ipv4 = String(stdout || '')
         .split(/\r?\n/)
         .map((s) => s.trim())

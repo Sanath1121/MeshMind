@@ -16,7 +16,7 @@ import {
   ShieldCheck,
   Wifi
 } from 'lucide-react';
-import { apiFetch, normalizeClientHubUrl } from '../api.js';
+import { apiFetch, copyToClipboard, normalizeClientHubUrl } from '../api.js';
 
 function extractHostForPing(url) {
   try {
@@ -50,6 +50,8 @@ export default function ConnectDeviceView({
         : 'lan'
   );
   const userPickedTransportRef = useRef(false);
+  const prevDetectedTsRef = useRef(detectedTailscaleUrl);
+  const prevSavedPublicRef = useRef(savedPublicUrl);
   const [selectedLanUrl, setSelectedLanUrl] = useState('');
   const [tailscaleInput, setTailscaleInput] = useState(() => detectedTailscaleUrl || savedPublicUrl || '');
   const [customUrlInput, setCustomUrlInput] = useState(() => savedPublicUrl || '');
@@ -67,27 +69,29 @@ export default function ConnectDeviceView({
   const [copiedId, setCopiedId] = useState('');
 
   useEffect(() => {
-    if (detectedTailscaleUrl && !tailscaleInput) {
-      setTailscaleInput(detectedTailscaleUrl);
+    if (detectedTailscaleUrl && detectedTailscaleUrl !== prevDetectedTsRef.current) {
+      setTailscaleInput((curr) => (curr === '' || curr === prevDetectedTsRef.current ? detectedTailscaleUrl : curr));
+      if (!userPickedTransportRef.current) {
+        setTransportMode('tailscale');
+      }
     }
-    if (!userPickedTransportRef.current && detectedTailscaleUrl) {
-      setTransportMode('tailscale');
-    }
-  }, [detectedTailscaleUrl, tailscaleInput]);
+    prevDetectedTsRef.current = detectedTailscaleUrl;
+  }, [detectedTailscaleUrl]);
 
   useEffect(() => {
-    if (savedPublicUrl && !customUrlInput) {
-      setCustomUrlInput(savedPublicUrl);
-    }
-    if (!userPickedTransportRef.current && savedPublicUrl) {
-      if (/100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|\.ts\.net/i.test(savedPublicUrl)) {
-        if (!tailscaleInput) setTailscaleInput(savedPublicUrl);
-        setTransportMode('tailscale');
-      } else if (!detectedTailscaleUrl) {
+    if (savedPublicUrl !== prevSavedPublicRef.current) {
+      setCustomUrlInput((curr) => (curr === '' || curr === prevSavedPublicRef.current ? savedPublicUrl : curr));
+      if (savedPublicUrl && /100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|\.ts\.net/i.test(savedPublicUrl)) {
+        setTailscaleInput((curr) => (curr === '' || curr === prevSavedPublicRef.current ? savedPublicUrl : curr));
+        if (!userPickedTransportRef.current) {
+          setTransportMode('tailscale');
+        }
+      } else if (savedPublicUrl && !detectedTailscaleUrl && !userPickedTransportRef.current) {
         setTransportMode('custom');
       }
     }
-  }, [savedPublicUrl, customUrlInput, tailscaleInput, detectedTailscaleUrl]);
+    prevSavedPublicRef.current = savedPublicUrl;
+  }, [savedPublicUrl, detectedTailscaleUrl]);
 
   const normalizedTsUrl = normalizeClientHubUrl(tailscaleInput, port);
   const normalizedCustomUrl = normalizeClientHubUrl(customUrlInput, port);
@@ -117,11 +121,15 @@ export default function ConnectDeviceView({
   const psCommand = `irm ${activeHubUrl}/worker.mjs -OutFile worker.mjs; node worker.mjs ${commonFlags}`;
   const bashCommand = `curl -s ${activeHubUrl}/worker.mjs -o worker.mjs && node worker.mjs ${commonFlags}`;
 
-  function copyText(id, text) {
-    navigator.clipboard.writeText(text);
-    setCopiedId(id);
-    onToast('Copied to clipboard');
-    setTimeout(() => setCopiedId(''), 1800);
+  async function copyText(id, text) {
+    try {
+      await copyToClipboard(text);
+      setCopiedId(id);
+      onToast('Copied to clipboard');
+      setTimeout(() => setCopiedId(''), 1800);
+    } catch (err) {
+      onToast(err.message || 'Copy failed — select and copy manually', 'error');
+    }
   }
 
   async function handleSaveRemoteUrl(rawValue) {
@@ -133,13 +141,12 @@ export default function ConnectDeviceView({
       });
       if (onSettingsUpdated && data.settings) onSettingsUpdated(data.settings);
       if (onNetworkUpdated && data.network) onNetworkUpdated(data.network);
-      if (data.settings?.public_hub_url) {
-        if (transportMode === 'tailscale') setTailscaleInput(data.settings.public_hub_url);
-        setCustomUrlInput(data.settings.public_hub_url);
-      }
+      const nextSaved = data.settings?.public_hub_url || '';
+      if (transportMode === 'tailscale') setTailscaleInput(nextSaved || detectedTailscaleUrl || '');
+      setCustomUrlInput(nextSaved);
       onToast(
-        data.settings?.public_hub_url
-          ? `Saved default remote Hub URL: ${data.settings.public_hub_url}`
+        nextSaved
+          ? `Saved default remote Hub URL: ${nextSaved}`
           : 'Cleared custom remote Hub URL'
       );
     } catch (err) {
@@ -362,6 +369,11 @@ export default function ConnectDeviceView({
                 placeholder={`100.88.12.5 or http://100.88.12.5:${port}`}
                 className="w-full px-3 py-2 rounded-lg bg-[#090b10] border border-slate-700 text-xs font-mono text-emerald-200 focus:border-emerald-500 outline-none"
               />
+              {isPlaceholderTs && (
+                <div className="text-[11px] text-amber-300/90 mt-1">
+                  Enter the Hub host&apos;s real <code>100.x.y.z</code> Tailscale IP above before copying commands below.
+                </div>
+              )}
             </div>
             <div className="lg:col-span-4 flex gap-2">
               <button
