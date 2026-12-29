@@ -9,6 +9,7 @@ export default defineConfig({
     host: true,
     proxy: {
       '/api': 'http://127.0.0.1:4800',
+      '/llms.txt': 'http://127.0.0.1:4800',
       '/worker.mjs': 'http://127.0.0.1:4800',
       '/ws': {
         target: 'ws://127.0.0.1:4800',

@@ -3,6 +3,7 @@ import {
   Activity,
   Cpu,
   GitBranch,
+  HelpCircle,
   MessageSquare,
   Plus,
   Radio,
@@ -32,6 +33,7 @@ export default function Sidebar({
   onDeleteProject,
   onOpenNewProject,
   onOpenSettings,
+  onStartTour,
   agents,
   tasks,
   messagesCount,
@@ -55,13 +57,24 @@ export default function Sidebar({
             <div className="text-[11px] text-slate-400 mt-0.5 font-mono">AGENT CONTROL PLANE</div>
           </div>
         </div>
-        <button
-          onClick={onOpenSettings}
-          title="Orchestrator & AI Settings"
-          className="p-1.5 rounded-md text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
-        >
-          <Settings className="w-4 h-4" />
-        </button>
+        <div className="flex items-center gap-1">
+          <button
+            onClick={onStartTour}
+            title="Take Interactive UI Tour"
+            data-tour="tour-trigger"
+            className="p-1.5 rounded-md text-slate-400 hover:text-cyan-300 hover:bg-slate-800 transition-colors cursor-pointer"
+          >
+            <HelpCircle className="w-4 h-4" />
+          </button>
+          <button
+            onClick={onOpenSettings}
+            title="Orchestrator & AI Settings"
+            data-tour="settings"
+            className="p-1.5 rounded-md text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+          >
+            <Settings className="w-4 h-4" />
+          </button>
+        </div>
       </div>
 
       {/* Primary Navigation */}
@@ -77,6 +90,7 @@ export default function Sidebar({
           return (
             <button
               key={item.id}
+              data-tour={`nav-${item.id}`}
               onClick={() => setActiveTab(item.id)}
               className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-[13px] font-medium transition-all cursor-pointer ${
                 active
@@ -103,7 +117,7 @@ export default function Sidebar({
       </nav>
 
       {/* Projects Section */}
-      <div className="px-3 pt-3 pb-2 flex items-center justify-between border-t border-slate-800/70 mt-1">
+      <div data-tour="projects" className="px-3 pt-3 pb-2 flex items-center justify-between border-t border-slate-800/70 mt-1">
         <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Projects</span>
         <button
           onClick={onOpenNewProject}

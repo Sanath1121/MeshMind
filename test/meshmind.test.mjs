@@ -699,3 +699,73 @@ test('worker.mjs pong-timeout watchdog reconnects cleanly when Hub blackholes he
   await waitUntil(() => connectionCount >= 2 && stderr.includes('Hub heartbeat timed out'), 8000, 100);
   assert.ok(connectionCount >= 2, 'Expected worker to reconnect after heartbeat pong timeout');
 });
+
+test('/api/agent-guide and /llms.txt serve live self-onboarding guide without leaking Join Token', async (t) => {
+  const port = await getFreePort();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'meshmind-guide-'));
+  const dbPath = path.join(tmpDir, 'guide.sqlite');
+
+  const proc = spawn(process.execPath, [path.join(ROOT_DIR, 'server', 'index.mjs')], {
+    cwd: ROOT_DIR,
+    env: {
+      ...process.env,
+      PORT: String(port),
+      HOST: '127.0.0.1',
+      MESHMIND_DB_PATH: dbPath,
+      MESHMIND_PUBLIC_URL: `100.88.12.5:${port}`
+    },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+  t.after(() => {
+    if (!proc.killed) proc.kill();
+    setTimeout(() => {
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+    }, 200);
+  });
+
+  const base = `http://127.0.0.1:${port}`;
+  await waitUntil(async () => {
+    try {
+      const r = await fetch(`${base}/api/health`);
+      return r.ok;
+    } catch {
+      return false;
+    }
+  }, 8000, 100);
+
+  const settingsRes = await (await fetch(`${base}/api/settings`)).json();
+  const secretToken = settingsRes.settings.hub_token;
+  assert.ok(secretToken && secretToken.startsWith('mm_'));
+
+  // Markdown /api/agent-guide
+  const mdRes = await fetch(`${base}/api/agent-guide`);
+  assert.equal(mdRes.status, 200);
+  assert.match(mdRes.headers.get('content-type') || '', /text\/markdown/i);
+  const md = await mdRes.text();
+  assert.match(md, /MeshMind Agent Self-Onboarding Guide/);
+  assert.match(md, new RegExp(`http://100\\.88\\.12\\.5:${port}`));
+  assert.match(md, /<HUB_JOIN_TOKEN>/);
+  assert.ok(!md.includes(secretToken), 'Must never leak raw hub_token in unauthenticated /api/agent-guide');
+
+  // Role-filtered supervisor guide
+  const supRes = await fetch(`${base}/api/agent-guide?role=supervisor`);
+  const supMd = await supRes.text();
+  assert.match(supMd, /Designated Supervisor Loop/);
+  assert.doesNotMatch(supMd, /Developer Execution Loop/);
+
+  // JSON format manifest
+  const jsonRes = await fetch(`${base}/api/agent-guide?format=json`);
+  assert.equal(jsonRes.status, 200);
+  const manifest = await jsonRes.json();
+  assert.equal(manifest.service, 'MeshMind');
+  assert.equal(manifest.hubUrl, `http://100.88.12.5:${port}`);
+  assert.equal(manifest.auth.header, 'X-MeshMind-Token');
+  assert.ok(!JSON.stringify(manifest).includes(secretToken), 'Must never leak raw hub_token in JSON manifest');
+
+  // /llms.txt alias
+  const llmsRes = await fetch(`${base}/llms.txt`);
+  assert.equal(llmsRes.status, 200);
+  const llmsText = await llmsRes.text();
+  assert.match(llmsText, /MeshMind Agent Self-Onboarding Guide/);
+  assert.ok(!llmsText.includes(secretToken));
+});

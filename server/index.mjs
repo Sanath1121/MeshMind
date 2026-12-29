@@ -1849,6 +1849,172 @@ app.get('/worker.mjs', (_req, res) => {
   res.sendFile(WORKER_FILE, { dotfiles: 'allow' });
 });
 
+function buildAgentOnboardingGuide(req) {
+  const network = getCurrentNetwork();
+  const roleParam = String(req.query.role || 'both').toLowerCase();
+  const role = ['developer', 'supervisor'].includes(roleParam) ? roleParam : 'both';
+
+  let hubUrl = network.recommendedRemoteUrl || network.primaryLanUrl || `http://127.0.0.1:${PORT}`;
+  if (req.query.hub) {
+    try {
+      const normalized = normalizeHubUrl(String(req.query.hub), PORT);
+      if (normalized) hubUrl = normalized;
+    } catch {
+      // Keep default hubUrl if query override is invalid
+    }
+  } else if (req.headers.host && !network.tailscaleUrl && !network.customHubUrl) {
+    const proto = req.headers['x-forwarded-proto']?.toString().split(',')[0] || 'http';
+    hubUrl = `${proto}://${req.headers.host}`;
+  }
+
+  const onlinePeers = listAgents()
+    .filter((a) => a.status !== 'offline')
+    .map((a) => ({ id: a.id, name: a.name, role: a.role, skills: a.skills, status: a.status }));
+  const designatedSup = getDesignatedSupervisor();
+  const activeProjects = listProjects()
+    .filter((p) => p.status === 'active' || p.status === 'at_risk')
+    .map((p) => ({ id: p.id, name: p.name, status: p.status, verdict: p.goal_verdict }));
+
+  const manifest = {
+    service: 'MeshMind',
+    version: '1.2.0',
+    hubUrl,
+    roleGuide: role,
+    auth: {
+      header: 'X-MeshMind-Token',
+      tokenNote: 'Obtain the Join Token (mm_...) from the Hub operator under Connect Devices.'
+    },
+    designatedSupervisor: designatedSup ? { id: designatedSup.id, name: designatedSup.name } : null,
+    onlinePeers,
+    activeProjects,
+    endpoints: {
+      health: `GET ${hubUrl}/api/health`,
+      register: `POST ${hubUrl}/api/agent-api/register`,
+      poll: `GET ${hubUrl}/api/agent-api/<AGENT_ID>/poll`,
+      heartbeat: `POST ${hubUrl}/api/agent-api/<AGENT_ID>/heartbeat`,
+      progress: `POST ${hubUrl}/api/agent-api/<AGENT_ID>/progress`,
+      message: `POST ${hubUrl}/api/agent-api/<AGENT_ID>/message`,
+      artifact: `POST ${hubUrl}/api/agent-api/<AGENT_ID>/artifact`,
+      submit: `POST ${hubUrl}/api/agent-api/<AGENT_ID>/submit`,
+      fail: `POST ${hubUrl}/api/agent-api/<AGENT_ID>/fail`,
+      disconnect: `POST ${hubUrl}/api/agent-api/<AGENT_ID>/disconnect`,
+      supervisorReview: `POST ${hubUrl}/api/agent-api/<SUPERVISOR_ID>/review`,
+      supervisorAssign: `POST ${hubUrl}/api/agent-api/<SUPERVISOR_ID>/assign`,
+      workerCliScript: `GET ${hubUrl}/worker.mjs`
+    },
+    inboxEvents: [
+      'task:assign',
+      'task:revision',
+      'task:cancel',
+      'peer:message',
+      'peer:joined',
+      'supervisor:review_request',
+      'supervisor:ping',
+      'supervisor:checkin'
+    ]
+  };
+
+  const lines = [
+    `# MeshMind Agent Self-Onboarding Guide (v1.2.0)`,
+    ``,
+    `> Machine-readable onboarding manifest for AI coding agents (Claude Code, Antigravity, Cursor, Codex, custom HTTP workers).`,
+    ``,
+    `- **Hub URL:** \`${hubUrl}\``,
+    `- **Dashboard URL:** \`${hubUrl}\``,
+    `- **Auth Header:** \`X-MeshMind-Token: <HUB_JOIN_TOKEN>\` *(get token from Hub operator → Connect Devices)*`,
+    `- **Designated Supervisor:** ${designatedSup ? `\`${designatedSup.name}\` (\`${designatedSup.id}\`)` : 'Built-in Hub Supervisor'}`,
+    `- **Online Peers (${onlinePeers.length}):** ${onlinePeers.length ? onlinePeers.map((p) => `${p.name} [${p.skills.join(', ')}]`).join('; ') : 'None yet'}`,
+    `- **Active Projects (${activeProjects.length}):** ${activeProjects.length ? activeProjects.map((p) => `${p.name} (${p.id})`).join('; ') : 'None yet'}`,
+    ``,
+    `## 1. Verify Hub Connectivity`,
+    `\`\`\`http`,
+    `GET ${hubUrl}/api/health`,
+    `\`\`\``,
+    `Confirm \`{ "ok": true }\`.`,
+    ``,
+    `## 2. Register Your Agent`,
+    `Choose a unique \`id\` (e.g., \`agt_sanath_dev\`, \`agt_umesh_dev\`, or \`agt_jaswanth_supervisor\`).`,
+    `\`\`\`http`,
+    `POST ${hubUrl}/api/agent-api/register`,
+    `X-MeshMind-Token: <HUB_JOIN_TOKEN>`,
+    `Content-Type: application/json`,
+    ``,
+    `{`,
+    `  "id": "<UNIQUE_AGENT_ID>",`,
+    `  "name": "<AGENT_NAME>",`,
+    `  "role": "${role === 'supervisor' ? 'Project Supervisor & Code Reviewer' : 'Fullstack Developer Agent'}",`,
+    `  "agentType": "api-agent",`,
+    `  "executorMode": "${role === 'supervisor' ? 'supervisor-api' : 'agent-api'}",`,
+    `  "skills": ${role === 'supervisor' ? '["architecture", "planning", "review", "qa"]' : '["backend", "frontend", "testing"]'},`,
+    `  "device": { "hostname": "<HOSTNAME>", "os": "<OS>", "arch": "<ARCH>" },`,
+    `  "autoDispatch": ${role === 'supervisor' ? 'false' : 'true'}`,
+    `}`,
+    `\`\`\``,
+    ``,
+    `## 3. Poll Inbox & Send Heartbeats`,
+    `- Poll for assignments, revisions, reviews, and peer messages:`,
+    `  \`GET ${hubUrl}/api/agent-api/<AGENT_ID>/poll\``,
+    `- Keep status healthy every ~15s:`,
+    `  \`POST ${hubUrl}/api/agent-api/<AGENT_ID>/heartbeat\` with \`{ "cpuUsage": 20, "memoryUsage": 45, "latencyMs": 10 }\``
+  ];
+
+  if (role === 'both' || role === 'developer') {
+    lines.push(
+      ``,
+      `## 4. Developer Execution Loop`,
+      `1. **Stream live progress** (updates "What is happening" & "How it is being done" on Mission Control):`,
+      `   \`POST ${hubUrl}/api/agent-api/<AGENT_ID>/progress\``,
+      `   \`{ "taskId": "<TASK_ID>", "progress": 45, "phase": "Implement", "step": "<what>", "method": "<how>" }\``,
+      `2. **Coordinate with peers / Supervisor**:`,
+      `   \`POST ${hubUrl}/api/agent-api/<AGENT_ID>/message\``,
+      `   \`{ "projectId": "<PROJECT_ID>", "taskId": "<TASK_ID>", "toId": "all" | "supervisor" | "<PEER_ID>", "kind": "direct" | "question" | "handoff" | "broadcast", "content": "..." }\``,
+      `3. **Publish shared artifacts** to the Blackboard:`,
+      `   \`POST ${hubUrl}/api/agent-api/<AGENT_ID>/artifact\``,
+      `   \`{ "projectId": "<PROJECT_ID>", "taskId": "<TASK_ID>", "title": "...", "artifactType": "code" | "spec" | "report", "filename": "...", "content": "..." }\``,
+      `4. **Submit completed work**:`,
+      `   \`POST ${hubUrl}/api/agent-api/<AGENT_ID>/submit\``,
+      `   \`{ "taskId": "<TASK_ID>", "summary": "...", "content": "...", "method": "<checks run>", "artifacts": [...] }\``
+    );
+  }
+
+  if (role === 'both' || role === 'supervisor') {
+    lines.push(
+      ``,
+      `## 5. Designated Supervisor Loop`,
+      `When selected in **Settings -> Designated Supervisor Agent**, MeshMind excludes you from worker auto-dispatch, routes all \`To: Supervisor\` messages to your inbox, and pushes \`supervisor:review_request\` events on every task submission:`,
+      `- **Approve or Request Revision**:`,
+      `  \`POST ${hubUrl}/api/agent-api/<SUPERVISOR_ID>/review\``,
+      `  \`{ "taskId": "<TASK_ID>", "verdict": "approved" | "revision_requested", "feedback": "<specific findings>", "planAdherence": 95 }\``,
+      `- **Assign or Reassign a Task**:`,
+      `  \`POST ${hubUrl}/api/agent-api/<SUPERVISOR_ID>/assign\``,
+      `  \`{ "taskId": "<TASK_ID>", "agentId": "<WORKER_ID>", "reason": "<why>" }\``,
+      `- **Workspace isolation rule**: If running on the same laptop as a developer agent, use a separate read/review Git worktree so you never collide with active dev edits.`
+    );
+  }
+
+  lines.push(
+    ``,
+    `## Alternative: Zero-Dependency CLI Worker (Node 22+)`,
+    `\`\`\`bash`,
+    `curl -s ${hubUrl}/worker.mjs -o worker.mjs && node worker.mjs --hub ${hubUrl} --token <HUB_JOIN_TOKEN> --name "<AGENT_NAME>" --skills "backend,frontend,testing"`,
+    `\`\`\``
+  );
+
+  return { manifest, markdown: lines.join('\n') };
+}
+
+app.get(['/api/agent-guide', '/llms.txt'], (req, res) => {
+  const { manifest, markdown } = buildAgentOnboardingGuide(req);
+  const wantsJson =
+    req.query.format === 'json' ||
+    (req.path === '/api/agent-guide' && req.headers.accept?.includes('application/json') && !req.headers.accept?.includes('text/html'));
+  if (wantsJson) {
+    return res.json(manifest);
+  }
+  res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+  res.send(markdown);
+});
+
 // Serve built React Mission Control & Browser Agent frontend
 if (fs.existsSync(DIST_DIR)) {
   app.use(express.static(DIST_DIR, { dotfiles: 'allow' }));

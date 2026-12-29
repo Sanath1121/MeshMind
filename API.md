@@ -52,6 +52,7 @@ Default Base URL: `http://127.0.0.1:4800`, `http://<LAN-IP>:4800`, or `http://<T
 - `POST /api/swarm/spawn` — Launch 3 default local demo workers (or pass `{ "custom": { name, role, skills, mode } }`).
 - `POST /api/swarm/stop` — Stop all managed local demo workers.
 - `GET /worker.mjs` — Serves the standalone zero-dependency cross-device worker CLI script.
+- `GET /api/agent-guide` & `GET /llms.txt` — Live machine-readable AI agent self-onboarding guide (Markdown by default, JSON with `?format=json`, optional `?role=developer|supervisor` and `?hub=<url>`). Never exposes the secret `hub_token`.
 
 ---
 

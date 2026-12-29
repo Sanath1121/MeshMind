@@ -2,6 +2,20 @@
 
 All notable changes to **MeshMind** are documented in this file.
 
+## [1.2.0] — 2026-12-29
+
+Added interactive human onboarding (**Guided UI Tour**) and zero-friction AI agent onboarding (**`/api/agent-guide`**, **`/llms.txt`**, and **1-Click Copy AI Agent Prompts**).
+
+### Added
+- **Interactive 7-Step Guided UI Tour (`src/components/GuidedTour.jsx`, `Sidebar.jsx`, `App.jsx`)**:
+  - Auto-launches once on first visit (persisted in `localStorage`) with `Skip`, `Back`, `Next`, step dots, keyboard navigation (`Esc`, `←`, `→`), and a `?` replay button next to Settings in the sidebar.
+  - Spotlights real UI anchors and auto-switches tabs across **Projects**, **Mission Control**, **Task Plan & DAG**, **Agent Fleet & Trace**, **Inter-Agent Comms**, **Connect Devices**, and **Settings**.
+- **AI Agent Self-Onboarding Endpoints (`GET /api/agent-guide`, `GET /llms.txt`)**:
+  - Serves a live Markdown or JSON (`?format=json`) protocol manifest populated with the active Hub URL, designated Supervisor, online peers, and `/api/agent-api/*` instructions (supports `?role=developer|supervisor` and never exposes the raw `hub_token`).
+- **1-Click AI Agent Prompts in Connect Devices (`src/components/ConnectDeviceView.jsx`)**:
+  - Adds **Copy Developer Agent Prompt**, **Copy Supervisor Agent Prompt**, **Copy `/api/agent-guide` URL**, and live expandable prompt previews synced to your active Tailscale / LAN / Custom URL and Join Token.
+- **Automated Tests (`test/meshmind.test.mjs`)**: Added tests verifying `/api/agent-guide`, `/llms.txt`, role filtering, JSON manifest output, and non-leakage of `hub_token`.
+
 ## [1.1.0] — 2026-12-29
 
 Added first-class **Tailscale Virtual LAN** remote team support and **Designated Remote Supervisor** orchestration.

@@ -9,6 +9,7 @@ import ConnectDeviceView from './components/ConnectDeviceView.jsx';
 import NewProjectModal from './components/NewProjectModal.jsx';
 import SettingsModal from './components/SettingsModal.jsx';
 import BrowserAgentPage from './components/BrowserAgentPage.jsx';
+import GuidedTour, { TOUR_STORAGE_KEY } from './components/GuidedTour.jsx';
 
 function upsertById(list, item) {
   if (!item?.id) return list;
@@ -43,6 +44,13 @@ export default function App() {
   const [selectedTaskId, setSelectedTaskId] = useState(null);
   const [showNewProject, setShowNewProject] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [showTour, setShowTour] = useState(() => {
+    try {
+      return localStorage.getItem(TOUR_STORAGE_KEY) !== 'true';
+    } catch {
+      return false;
+    }
+  });
   const [spawningSwarm, setSpawningSwarm] = useState(false);
   const [auditing, setAuditing] = useState(false);
   const [toast, setToast] = useState(null);
@@ -278,6 +286,7 @@ export default function App() {
         onDeleteProject={handleDeleteProject}
         onOpenNewProject={() => setShowNewProject(true)}
         onOpenSettings={() => setShowSettings(true)}
+        onStartTour={() => setShowTour(true)}
         agents={agents}
         tasks={tasks}
         messagesCount={messages.length}
@@ -380,6 +389,12 @@ export default function App() {
           if (nextNetwork) setNetwork(nextNetwork);
         }}
         onToast={showToast}
+      />
+
+      <GuidedTour
+        open={showTour}
+        onClose={() => setShowTour(false)}
+        onNavigate={setActiveTab}
       />
 
       {/* Toast Notification */}

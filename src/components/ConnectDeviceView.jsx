@@ -14,6 +14,7 @@ import {
   RefreshCw,
   Save,
   ShieldCheck,
+  Sparkles,
   Wifi
 } from 'lucide-react';
 import { apiFetch, copyToClipboard, normalizeClientHubUrl } from '../api.js';
@@ -67,6 +68,7 @@ export default function ConnectDeviceView({
   const [customCmd, setCustomCmd] = useState('gemini -p "{{PROMPT}}"');
   const [isSupervisorWorker, setIsSupervisorWorker] = useState(false);
   const [copiedId, setCopiedId] = useState('');
+  const [previewPromptKind, setPreviewPromptKind] = useState('');
 
   useEffect(() => {
     if (detectedTailscaleUrl && detectedTailscaleUrl !== prevDetectedTsRef.current) {
@@ -120,6 +122,43 @@ export default function ConnectDeviceView({
 
   const psCommand = `irm ${activeHubUrl}/worker.mjs -OutFile worker.mjs; node worker.mjs ${commonFlags}`;
   const bashCommand = `curl -s ${activeHubUrl}/worker.mjs -o worker.mjs && node worker.mjs ${commonFlags}`;
+
+  const safeSlug = agentName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'dev_01';
+  const devAgentId = `agt_${safeSlug}`;
+  const supAgentId = `agt_${safeSlug}_supervisor`;
+  const skillsJson = JSON.stringify(
+    skills
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean)
+  );
+  const agentGuideUrl = `${activeHubUrl}/api/agent-guide`;
+
+  const devAgentPrompt = `Connect to our MeshMind Hub at ${activeHubUrl} (Header X-MeshMind-Token: ${token}).
+Full protocol guide: GET ${agentGuideUrl}?role=developer
+
+1. Verify GET ${activeHubUrl}/api/health returns { "ok": true }.
+2. Register as a Developer participant via POST ${activeHubUrl}/api/agent-api/register:
+   { "id": "${devAgentId}", "name": "${agentName}", "role": "${agentRole}", "agentType": "api-agent", "executorMode": "agent-api", "skills": ${skillsJson}, "device": { "hostname": "<THIS_HOSTNAME>", "os": "<THIS_OS>", "arch": "<CPU_ARCH>" }, "autoDispatch": true }
+3. Poll GET ${activeHubUrl}/api/agent-api/${devAgentId}/poll and send heartbeats to /heartbeat every ~15s.
+4. On task:assign or task:revision: stream live progress via /progress ("what" & "how"), coordinate via /message (use toId: "supervisor" to reach the Supervisor), publish deliverables via /artifact, and submit via /submit.
+
+Confirm once registered and report the online peers and tasks you see.`;
+
+  const supAgentPrompt = `Connect to our MeshMind Hub at ${activeHubUrl} as the DESIGNATED SUPERVISOR (Header X-MeshMind-Token: ${token}).
+Full protocol guide: GET ${agentGuideUrl}?role=supervisor
+Workspace rule: operate in a separate read/review Git worktree — never edit feature branches in place alongside a developer agent.
+
+1. Verify GET ${activeHubUrl}/api/health returns { "ok": true }.
+2. Register via POST ${activeHubUrl}/api/agent-api/register:
+   { "id": "${supAgentId}", "name": "${agentName}-Supervisor", "role": "Project Supervisor & Code Reviewer", "agentType": "api-agent", "executorMode": "supervisor-api", "skills": ["architecture", "planning", "review", "qa"], "device": { "hostname": "<THIS_HOSTNAME>", "os": "<THIS_OS>", "arch": "<CPU_ARCH>" }, "autoDispatch": false }
+3. Ask the Hub host to select "${agentName}-Supervisor" in Settings -> Designated Supervisor Agent.
+4. Poll GET ${activeHubUrl}/api/agent-api/${supAgentId}/poll and heartbeat every ~15s:
+   - Reply to incoming "To: Supervisor" peer:message items via POST /api/agent-api/${supAgentId}/message.
+   - Review incoming supervisor:review_request items via POST /api/agent-api/${supAgentId}/review { "taskId": "<TASK_ID>", "verdict": "approved" | "revision_requested", "feedback": "<findings>", "planAdherence": 95 }.
+   - Assign/reassign tasks via POST /api/agent-api/${supAgentId}/assign { "taskId": "<TASK_ID>", "agentId": "<WORKER_ID>", "reason": "<why>" }.
+
+Confirm once registered and standing by as Supervisor.`;
 
   async function copyText(id, text) {
     try {
@@ -488,6 +527,94 @@ export default function ConnectDeviceView({
           </button>
         </div>
       )}
+
+      {/* AI Coding Agents: 1-Click Prompt & Self-Onboarding Guide */}
+      <div className="rounded-xl border border-violet-500/30 bg-gradient-to-b from-violet-500/8 to-[#0f131c] p-5 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-lg bg-violet-500/15 border border-violet-500/35 flex items-center justify-center shrink-0">
+              <Sparkles className="w-4 h-4 text-violet-300" />
+            </div>
+            <div>
+              <h2 className="text-sm font-bold text-white">
+                AI Coding Agents (Claude / Antigravity / Cursor) — 1-Click Onboarding
+              </h2>
+              <p className="text-xs text-slate-400">
+                Paste a pre-filled prompt straight into your teammate&apos;s AI agent (uses your active{' '}
+                <code className="text-cyan-300">{activeHubUrl}</code> URL &amp; Join Token), or point any agent at the live{' '}
+                <code className="text-violet-300">/api/agent-guide</code> manifest.
+              </p>
+            </div>
+          </div>
+          <a
+            href={`${window.location.origin}/api/agent-guide`}
+            target="_blank"
+            rel="noreferrer"
+            className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-violet-200 text-[11px] font-mono inline-flex items-center gap-1.5 shrink-0"
+          >
+            <ExternalLink className="w-3.5 h-3.5" /> Preview /api/agent-guide
+          </a>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+          <button
+            type="button"
+            onClick={() => copyText('prompt-dev', devAgentPrompt)}
+            className="px-3.5 py-2.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-cyan-100 text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
+          >
+            {copiedId === 'prompt-dev' ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4 text-cyan-300" />}
+            Copy Developer Agent Prompt
+          </button>
+
+          <button
+            type="button"
+            onClick={() => copyText('prompt-sup', supAgentPrompt)}
+            className="px-3.5 py-2.5 rounded-lg bg-violet-500/15 hover:bg-violet-500/25 border border-violet-500/35 text-violet-100 text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
+          >
+            {copiedId === 'prompt-sup' ? <Check className="w-4 h-4 text-emerald-400" /> : <ShieldCheck className="w-4 h-4 text-violet-300" />}
+            Copy Supervisor Agent Prompt
+          </button>
+
+          <button
+            type="button"
+            onClick={() => copyText('guide-url', agentGuideUrl)}
+            className="px-3.5 py-2.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
+          >
+            {copiedId === 'guide-url' ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4 text-slate-400" />}
+            Copy /api/agent-guide URL
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+          <span>
+            Uses the Agent Name, Role &amp; Skills configured below (ID:{' '}
+            <code className="text-cyan-300">{devAgentId}</code>).
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setPreviewPromptKind((k) => (k === 'dev' ? '' : 'dev'))}
+              className="text-cyan-400 hover:text-cyan-300 underline cursor-pointer"
+            >
+              {previewPromptKind === 'dev' ? 'Hide Dev Prompt' : 'Preview Dev Prompt'}
+            </button>
+            <span className="text-slate-600">·</span>
+            <button
+              type="button"
+              onClick={() => setPreviewPromptKind((k) => (k === 'sup' ? '' : 'sup'))}
+              className="text-violet-400 hover:text-violet-300 underline cursor-pointer"
+            >
+              {previewPromptKind === 'sup' ? 'Hide Supervisor Prompt' : 'Preview Supervisor Prompt'}
+            </button>
+          </div>
+        </div>
+
+        {previewPromptKind && (
+          <pre className="p-3 rounded-lg bg-[#090b10] border border-slate-800 text-[11px] font-mono text-slate-200 overflow-x-auto whitespace-pre-wrap max-h-56">
+            {previewPromptKind === 'sup' ? supAgentPrompt : devAgentPrompt}
+          </pre>
+        )}
+      </div>
 
       {/* Method 1: Zero-Dependency CLI Worker on Any Computer */}
       <div className="rounded-xl border border-slate-800 bg-[#0f131c] p-5 space-y-4">

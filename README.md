@@ -17,7 +17,7 @@ Give MeshMind a project goal and context — it decomposes the project into a **
   2. **Zero-Install Browser Device Agent (`/agent`)** — Open on any phone, tablet, or laptop browser to join as a live node.
   3. **External Agent Control REST API (`/api/agent-api/*`)** — Register external/API-driven agents, poll assigned tasks & peer messages, stream mid-task progress, publish artifacts, and submit deliverables over plain HTTP.
 - **Instant Local Multi-Agent Swarm (`server/localSwarm.mjs`)**: One-click spawns 3 real local `worker.mjs` WebSocket workers (`Atlas-Architect`, `Nova-Backend`, `Pixel-Frontend`) to test full orchestration immediately.
-- **Real-Time Mission Control UI (`src/`)**: React 19 + Vite 7 + Tailwind CSS v4 dashboard with **Mission Control**, interactive **Task Plan & DAG** SVG graph, **Agent Fleet & Trace**, **Inter-Agent Comms**, and **Connect Devices**.
+- **Real-Time Mission Control UI (`src/`)**: React 19 + Vite 7 + Tailwind CSS v4 dashboard with **Mission Control**, interactive **Task Plan & DAG** SVG graph, **Agent Fleet & Trace**, **Inter-Agent Comms**, **Connect Devices** (with **1-Click AI Agent Prompts** & `/api/agent-guide`), and a built-in **Interactive UI Tour** (`?` button in the sidebar).
 - **Zero-Native-Build SQLite Persistence (`server/db.mjs`)**: Uses Node.js built-in `node:sqlite` (`DatabaseSync`, WAL mode) so state survives restarts with zero external database setup.
 
 ---
@@ -32,7 +32,7 @@ Give MeshMind a project goal and context — it decomposes the project into a **
 | [docs/AUTOPILOT_INTEGRATION.md](./docs/AUTOPILOT_INTEGRATION.md) | Guide for using MeshMind with `autopilot-ai` + `ntfy` across a 4-person team |
 | [SECURITY.md](./SECURITY.md) | Join token auth, LAN vs. Tailscale/VPN guidance, API key & CLI execution safety |
 | [CONTRIBUTING.md](./CONTRIBUTING.md) | Local development setup, folder layout, verification checklist |
-| [CHANGELOG.md](./CHANGELOG.md) | Version history (`v1.1.0`) |
+| [CHANGELOG.md](./CHANGELOG.md) | Version history (`v1.0.0` – `v1.2.0`) |
 
 ---
 
