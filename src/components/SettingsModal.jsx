@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { X, Settings, Save } from 'lucide-react';
 import { apiFetch } from '../api.js';
 
-export default function SettingsModal({ open, onClose, settings, onUpdated, onToast }) {
+export default function SettingsModal({ open, onClose, settings, network, agents = [], onUpdated, onToast }) {
   const [form, setForm] = useState({
     llm_provider: 'builtin',
     llm_api_key: '',
@@ -10,7 +10,9 @@ export default function SettingsModal({ open, onClose, settings, onUpdated, onTo
     llm_base_url: 'https://api.openai.com/v1',
     auto_dispatch: 'true',
     auto_review: 'true',
-    stall_timeout_sec: '90'
+    stall_timeout_sec: '90',
+    supervisor_agent_id: '',
+    public_hub_url: ''
   });
   const [saving, setSaving] = useState(false);
 
@@ -23,7 +25,9 @@ export default function SettingsModal({ open, onClose, settings, onUpdated, onTo
         llm_base_url: settings.llm_base_url || 'https://api.openai.com/v1',
         auto_dispatch: settings.auto_dispatch || 'true',
         auto_review: settings.auto_review || 'true',
-        stall_timeout_sec: settings.stall_timeout_sec || '90'
+        stall_timeout_sec: settings.stall_timeout_sec || '90',
+        supervisor_agent_id: settings.supervisor_agent_id || '',
+        public_hub_url: settings.public_hub_url || ''
       });
     }
   }, [settings, open]);
@@ -35,7 +39,7 @@ export default function SettingsModal({ open, onClose, settings, onUpdated, onTo
     setSaving(true);
     try {
       const data = await apiFetch('/api/settings', { method: 'PATCH', body: form });
-      onUpdated(data.settings);
+      onUpdated(data.settings, data.network);
       onToast('Orchestrator settings saved');
       onClose();
     } catch (err) {
@@ -122,6 +126,42 @@ export default function SettingsModal({ open, onClose, settings, onUpdated, onTo
           )}
 
           <div className="pt-2 border-t border-slate-800 space-y-2.5">
+            <div>
+              <label className="text-xs font-medium text-slate-300 block mb-1">
+                Designated Supervisor Agent
+              </label>
+              <select
+                value={form.supervisor_agent_id}
+                onChange={(e) => setForm({ ...form, supervisor_agent_id: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg bg-[#090b10] border border-slate-700 text-xs text-white focus:border-cyan-500 outline-none"
+              >
+                <option value="">Built-in Hub Supervisor (Default)</option>
+                {agents.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name} ({a.device_hostname}) — {a.status}
+                  </option>
+                ))}
+              </select>
+              <p className="text-[11px] text-slate-500 mt-1">
+                Routes all &quot;To: Supervisor&quot; messages and task review requests directly to the chosen agent, and excludes it from automatic worker dispatch.
+              </p>
+            </div>
+
+            <div>
+              <label className="text-xs font-medium text-slate-300 block mb-1">
+                Remote / Tailscale Hub URL (Optional Override)
+              </label>
+              <input
+                value={form.public_hub_url}
+                onChange={(e) => setForm({ ...form, public_hub_url: e.target.value })}
+                placeholder={network?.tailscaleUrl || 'http://100.x.y.z:4800 or http://host.tailnet.ts.net:4800'}
+                className="w-full px-3 py-2 rounded-lg bg-[#090b10] border border-slate-700 text-xs font-mono text-emerald-200 focus:border-cyan-500 outline-none"
+              />
+              <p className="text-[11px] text-slate-500 mt-1">
+                Used as the default Hub URL in Connect Devices commands for remote teammates over Tailscale (100.x.y.z) or MagicDNS. Leave blank to auto-detect.
+              </p>
+            </div>
+
             <label className="flex items-center justify-between text-xs text-slate-300 cursor-pointer">
               <span>Auto-dispatch ready tasks to matching online device agents</span>
               <input

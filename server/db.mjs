@@ -180,7 +180,9 @@ const DEFAULT_SETTINGS = {
   llm_base_url: () => process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1',
   auto_dispatch: () => 'true',
   auto_review: () => 'true',
-  stall_timeout_sec: () => '90'
+  stall_timeout_sec: () => '90',
+  supervisor_agent_id: () => '',
+  public_hub_url: () => process.env.MESHMIND_PUBLIC_URL || ''
 };
 
 export function initSettings() {

@@ -1,6 +1,6 @@
 {
   "name": "meshmind",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "MeshMind — Distributed Multi-Agent Project Orchestration Control Plane across Devices",
   "type": "module",
   "scripts": {
@@ -8,7 +8,8 @@
     "dev:web": "vite",
     "build": "vite build",
     "start": "node server/index.mjs",
-    "worker": "node worker/worker.mjs"
+    "worker": "node worker/worker.mjs",
+    "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
     "@google/genai": "^3.12.0",

@@ -23,7 +23,7 @@ const KIND_STYLES = {
   direct: 'bg-slate-800 text-slate-300 border-slate-700'
 };
 
-export default function CommsView({ project, messages, agents, tasks, onToast }) {
+export default function CommsView({ project, messages, agents, tasks, settings = {}, onToast }) {
   const [filterKind, setFilterKind] = useState('all');
   const [toId, setToId] = useState('all');
   const [msgKind, setMsgKind] = useState('directive');
@@ -31,6 +31,10 @@ export default function CommsView({ project, messages, agents, tasks, onToast })
   const [sending, setSending] = useState(false);
 
   const taskById = useMemo(() => new Map(tasks.map((t) => [t.id, t])), [tasks]);
+  const designatedSupervisor = useMemo(
+    () => agents.find((a) => a.id === settings?.supervisor_agent_id) || null,
+    [agents, settings?.supervisor_agent_id]
+  );
 
   const filtered = useMemo(() => {
     if (filterKind === 'all') return messages;
@@ -191,6 +195,9 @@ export default function CommsView({ project, messages, agents, tasks, onToast })
             className="px-3 py-2 rounded-lg bg-[#090b10] border border-slate-700 text-xs text-slate-200 outline-none focus:border-cyan-500"
           >
             <option value="all">To: All Connected Agents</option>
+            <option value="supervisor">
+              To: {designatedSupervisor ? `${designatedSupervisor.name} (Supervisor)` : 'Supervisor'}
+            </option>
             {agents
               .filter((a) => a.status !== 'offline')
               .map((a) => (

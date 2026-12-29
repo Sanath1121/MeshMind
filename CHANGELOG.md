@@ -2,6 +2,28 @@
 
 All notable changes to **MeshMind** are documented in this file.
 
+## [1.1.0] — 2026-12-29
+
+Added first-class **Tailscale Virtual LAN** remote team support and **Designated Remote Supervisor** orchestration.
+
+### Added
+- **Tailscale Virtual LAN Discovery & Diagnostics (`server/network.mjs`, `GET /api/network/tailscale`)**:
+  - Automatically detects and classifies Tailscale `100.64.0.0/10` IPv4 interfaces alongside physical LAN interfaces.
+  - Adds `GET /api/network/tailscale` to inspect local Tailscale CLI state, MagicDNS hostname, and peer status with graceful fallback.
+  - Adds persistent `public_hub_url` setting (`MESHMIND_PUBLIC_URL` env var or UI) with automatic URL/bare-IP normalization (`100.88.12.5` → `http://100.88.12.5:4800`).
+- **Tailscale-Ready Connect Devices UI (`src/components/ConnectDeviceView.jsx`)**:
+  - Transport switcher for **Tailscale (Remote)**, **Same Wi-Fi / LAN**, and **Custom URL / MagicDNS**.
+  - Built-in 1-click copyable Windows Firewall rule (`New-NetFirewallRule` TCP 4800) and `tailscale ping` P2P verification command.
+  - Clickable detected `TS` / `LAN` network interfaces, live `Detect Tailscale` probe, and Dev Worker / Supervisor (`--supervisor`) command presets.
+- **Designated Remote Supervisor (`server/index.mjs`, `server/scheduler.mjs`, `SettingsModal.jsx`, `AgentsView.jsx`)**:
+  - Designate a dedicated Supervisor agent via Settings (`supervisor_agent_id`), CLI (`worker.mjs --supervisor`), or REST (`designateSupervisor: true`).
+  - Routes `To: Supervisor` messages, task failure alerts, and `supervisor:review_request` submissions to the designated Supervisor and excludes it from automatic worker dispatch.
+  - Adds Supervisor-authorized `POST /api/agent-api/:id/review` and `POST /api/agent-api/:id/assign` endpoints with downstream handoff broadcasting.
+- **Worker CLI & Browser Agent Remote Resilience (`worker/worker.mjs`, `BrowserAgentPage.jsx`)**:
+  - Normalizes bare Tailscale IPs in `--hub`, adds `--supervisor` flag, pong-based zombie-socket watchdog for Tailscale P2P/DERP transitions, and Tailscale diagnostic hints on connection failures.
+  - Supports `?hub=` and editable Hub URL in the Browser Device Agent.
+- **Automated Test Suite (`test/meshmind.test.mjs`) & Tailscale Guide (`docs/TAILSCALE_SETUP.md`)**.
+
 ## [1.0.0] — 2026-12-21
 
 Initial v1.0.0 release of **MeshMind — Distributed Multi-Agent Project Orchestration Control Plane**.

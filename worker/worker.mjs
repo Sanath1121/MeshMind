@@ -54,16 +54,63 @@ Options:
   --mode <mode>       auto | ai | command | simulated (default: auto)
   --cmd <template>    Shell command for --mode command (use {{PROMPT}} and {{TASK_FILE}})
   --workdir <dir>     Optional directory to save generated deliverables locally
+  --supervisor        Designate this agent as the Hub's remote Supervisor
   --model <model>     LLM model name for --mode ai
   --api-base <url>    OpenAI-compatible API base URL (e.g. http://localhost:11434/v1)
 `);
   process.exit(0);
 }
 
-const HUB_URL = (args.hub || process.env.MESHMIND_HUB || 'http://127.0.0.1:4800').replace(/\/+$/, '');
+function isTailscaleIp(ip) {
+  const parts = String(ip || '').trim().split('.');
+  if (parts.length !== 4) return false;
+  const nums = parts.map((p) => (/^\d+$/.test(p) ? Number(p) : -1));
+  if (nums.some((n) => n < 0 || n > 255)) return false;
+  return nums[0] === 100 && nums[1] >= 64 && nums[1] <= 127;
+}
+
+function normalizeHubUrl(raw) {
+  const trimmed = String(raw || 'http://127.0.0.1:4800').trim();
+  const hasScheme = /^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(trimmed);
+  let parsed;
+  try {
+    parsed = new URL(hasScheme ? trimmed : `http://${trimmed}`);
+  } catch {
+    console.error(`Invalid --hub URL: "${trimmed}". Example: http://100.88.12.5:4800 or 100.88.12.5`);
+    process.exit(1);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    console.error(`Invalid --hub protocol "${parsed.protocol}". Use http:// or https://.`);
+    process.exit(1);
+  }
+  if (!hasScheme && !parsed.port) {
+    parsed.port = '4800';
+  }
+  const pathname = parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, '');
+  return `${parsed.protocol}//${parsed.host}${pathname}`;
+}
+
+function detectLocalTailscaleIp() {
+  const ifaces = os.networkInterfaces();
+  for (const addrs of Object.values(ifaces)) {
+    if (!addrs) continue;
+    for (const addr of addrs) {
+      if (addr.family === 'IPv4' && !addr.internal && isTailscaleIp(addr.address)) {
+        return addr.address;
+      }
+    }
+  }
+  return null;
+}
+
+const HUB_URL = normalizeHubUrl(args.hub || process.env.MESHMIND_HUB || 'http://127.0.0.1:4800');
+const HUB_HOSTNAME = new URL(HUB_URL).hostname;
+const IS_TAILSCALE_HUB = isTailscaleIp(HUB_HOSTNAME) || /\.ts\.net$/i.test(HUB_HOSTNAME);
+const LOCAL_TAILSCALE_IP = detectLocalTailscaleIp();
 const TOKEN = args.token || process.env.MESHMIND_TOKEN || '';
+const DESIGNATE_SUPERVISOR = Boolean(args.supervisor);
 const AGENT_NAME = args.name || `${os.hostname()}-Agent`;
-const AGENT_ROLE = args.role || 'Distributed Autonomous Agent';
+const AGENT_ROLE = args.role || (DESIGNATE_SUPERVISOR ? 'Team Supervisor Agent' : 'Distributed Autonomous Agent');
 const AGENT_TYPE = args['agent-type'] || 'cli';
 const SKILLS = String(args.skills || 'general,backend,frontend,testing')
   .split(',')
@@ -134,6 +181,8 @@ function sleep(ms) {
 let ws = null;
 let heartbeatTimer = null;
 let reconnectAttempt = 0;
+let lastPongAt = 0;
+let printedTailscaleHint = false;
 let activeTaskId = null;
 let cancelledTaskIds = new Set();
 let knownPeers = [];
@@ -539,11 +588,16 @@ function handlePeerMessage(msg) {
 }
 
 function connect() {
-  console.log(`[${AGENT_NAME}] Connecting to MeshMind Hub at ${HUB_URL} (mode=${RESOLVED_MODE})...`);
+  const transportTag = IS_TAILSCALE_HUB ? 'Tailscale Virtual LAN' : 'LAN/Direct';
+  console.log(
+    `[${AGENT_NAME}] Connecting to MeshMind Hub at ${HUB_URL} (${transportTag}, mode=${RESOLVED_MODE}${DESIGNATE_SUPERVISOR ? ', supervisor=true' : ''})...`
+  );
   ws = new WebSocket(WS_URL);
 
   ws.addEventListener('open', () => {
     reconnectAttempt = 0;
+    printedTailscaleHint = false;
+    lastPongAt = Date.now();
     const telemetry = getTelemetry();
     send('agent:register', {
       id: AGENT_ID,
@@ -552,17 +606,28 @@ function connect() {
       role: AGENT_ROLE,
       agentType: AGENT_TYPE,
       executorMode: RESOLVED_MODE,
+      designateSupervisor: DESIGNATE_SUPERVISOR,
       skills: SKILLS,
       device: {
         hostname: HOSTNAME,
         os: OS_LABEL,
         arch: os.arch(),
+        tailscaleIp: LOCAL_TAILSCALE_IP || undefined,
         ...telemetry
       }
     });
 
     if (heartbeatTimer) clearInterval(heartbeatTimer);
     heartbeatTimer = setInterval(() => {
+      if (Date.now() - lastPongAt > 25000) {
+        console.warn(`[${AGENT_NAME}] Hub heartbeat timed out (>25s). Reconnecting...`);
+        try {
+          ws.close(4008, 'Heartbeat timeout');
+        } catch {
+          // ignore
+        }
+        return;
+      }
       const stats = getTelemetry();
       send('agent:heartbeat', { ...stats, sentAt: Date.now() });
     }, 5000);
@@ -578,10 +643,15 @@ function connect() {
 
     const { type, payload = {} } = packet;
 
-    if (type === 'agent:registered') {
+    if (type === 'pong') {
+      lastPongAt = Date.now();
+    } else if (type === 'agent:registered') {
+      lastPongAt = Date.now();
       knownPeers = payload.peers || [];
       console.log(
-        `[${AGENT_NAME}] Registered as ${payload.agent?.id} | Skills: [${SKILLS.join(', ')}] | Peers online: ${knownPeers.length}`
+        `[${AGENT_NAME}] Registered as ${payload.agent?.id} | Skills: [${SKILLS.join(', ')}] | Peers online: ${knownPeers.length}${
+          DESIGNATE_SUPERVISOR ? ' | Role: DESIGNATED SUPERVISOR' : ''
+        }`
       );
     } else if (type === 'task:assign') {
       executeTask(payload, null);
@@ -593,6 +663,13 @@ function connect() {
       handlePeerMessage(payload);
     } else if (type === 'peer:joined') {
       knownPeers = [...knownPeers.filter((p) => p.id !== payload.id), payload];
+    } else if (type === 'supervisor:review_request') {
+      console.log(
+        `[${AGENT_NAME}] [SUPERVISOR REVIEW REQUEST] ${payload.task?.code}: ${payload.task?.title} from ${payload.submittedBy?.name} — ${payload.summary}`
+      );
+      if (payload.reviewEndpoint) {
+        console.log(`[${AGENT_NAME}] Submit review via POST ${HUB_URL}${payload.reviewEndpoint}`);
+      }
     } else if (type === 'supervisor:checkin') {
       sendPeerMessage({
         taskId: payload.taskId,
@@ -615,6 +692,12 @@ function connect() {
     if (ev.code === 4002) {
       console.log(`[${AGENT_NAME}] Removed by operator. Exiting.`);
       process.exit(0);
+    }
+    if (IS_TAILSCALE_HUB && !printedTailscaleHint) {
+      printedTailscaleHint = true;
+      console.log(
+        `[${AGENT_NAME}] Tailscale tip: verify tunnel with "tailscale ping ${HUB_HOSTNAME}" and confirm TCP port ${new URL(HUB_URL).port || '4800'} is allowed on the Hub host firewall.`
+      );
     }
     const waitMs = Math.min(15000, 1500 * Math.pow(1.5, reconnectAttempt++));
     console.log(`[${AGENT_NAME}] Disconnected (${ev.code}). Reconnecting in ${Math.round(waitMs / 1000)}s...`);

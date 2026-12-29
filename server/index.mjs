@@ -25,7 +25,7 @@ import {
   listArtifacts,
   listAudits
 } from './db.mjs';
-import { getNetworkEndpoints } from './network.mjs';
+import { getNetworkEndpoints, getTailscaleStatus, normalizeHubUrl } from './network.mjs';
 import { planProject } from './planner.mjs';
 import { createScheduler } from './scheduler.mjs';
 import { createSupervisor } from './supervisor.mjs';
@@ -100,6 +100,103 @@ function isAgentConnected(agentId) {
   const ws = agentSockets.get(agentId);
   if (ws && ws.readyState === WebSocket.OPEN) return true;
   return apiAgentSessions.has(agentId);
+}
+
+function getCurrentNetwork() {
+  return getNetworkEndpoints(PORT, { customHubUrl: getSetting('public_hub_url', '') });
+}
+
+function getDesignatedSupervisor() {
+  const supId = getSetting('supervisor_agent_id', '');
+  if (!supId) return null;
+  return getAgent(supId);
+}
+
+function forwardMessageToSupervisor(msg) {
+  const supId = getSetting('supervisor_agent_id', '');
+  if (supId && msg.from_id !== supId) {
+    sendToAgent(supId, { type: 'peer:message', payload: msg });
+  }
+}
+
+function ensureApiSession(agent) {
+  let session = apiAgentSessions.get(agent.id);
+  if (!session && agent.agent_type === 'api-agent') {
+    session = { lastSeen: Date.now(), inbox: [] };
+    apiAgentSessions.set(agent.id, session);
+    if (agent.status === 'offline') {
+      const nextStatus = agent.current_task_id ? 'working' : 'online';
+      db.prepare(`UPDATE agents SET status = ?, last_heartbeat = ? WHERE id = ?`).run(nextStatus, nowIso(), agent.id);
+      broadcast('agent:updated', getAgent(agent.id));
+    }
+  }
+  if (session) session.lastSeen = Date.now();
+  return session;
+}
+
+function routeSubmissionToRemoteSupervisor(task, submittingAgent, payload) {
+  const supId = getSetting('supervisor_agent_id', '');
+  if (!supId || supId === submittingAgent.id) return false;
+  const supAgent = getAgent(supId);
+  if (!supAgent) return false;
+
+  db.prepare(
+    `UPDATE tasks SET status = 'in_review', progress = 95, deliverable_summary = ?, deliverable_content = ?,
+     current_step = ?, current_method = ?, updated_at = ? WHERE id = ?`
+  ).run(
+    payload.summary || '',
+    payload.content || '',
+    `Awaiting review from Supervisor (${supAgent.name})`,
+    `Routed deliverable to designated remote Supervisor ${supAgent.name}`,
+    nowIso(),
+    task.id
+  );
+
+  db.prepare(
+    `UPDATE agents SET status = 'reviewing', current_action = ?,
+     current_method = ?, current_progress = 95, last_heartbeat = ? WHERE id = ?`
+  ).run(
+    `Submitted ${task.code} to Supervisor ${supAgent.name}`,
+    `Waiting for ${supAgent.name} to approve or request revision`,
+    nowIso(),
+    submittingAgent.id
+  );
+
+  const updatedTask = getTask(task.id);
+  const updatedAgent = getAgent(submittingAgent.id);
+  broadcast('task:updated', updatedTask);
+  broadcast('agent:updated', updatedAgent);
+
+  const project = getProject(task.project_id);
+  const taskArtifacts = listArtifacts(task.project_id).filter((a) => a.task_id === task.id);
+
+  sendToAgent(supAgent.id, {
+    type: 'supervisor:review_request',
+    payload: {
+      project: project ? { id: project.id, name: project.name, description: project.description, acceptance_criteria: project.acceptance_criteria } : null,
+      task: updatedTask,
+      submittedBy: { id: submittingAgent.id, name: submittingAgent.name, hostname: submittingAgent.device_hostname },
+      summary: payload.summary || '',
+      content: payload.content || '',
+      artifacts: taskArtifacts,
+      reviewEndpoint: `/api/agent-api/${supAgent.id}/review`
+    }
+  });
+
+  const notice = addMessage({
+    projectId: task.project_id,
+    taskId: task.id,
+    fromId: submittingAgent.id,
+    fromName: submittingAgent.name,
+    fromType: 'agent',
+    toId: supAgent.id,
+    toName: `${supAgent.name} (Supervisor)`,
+    kind: 'review',
+    content: `Submitted ${task.code} (${task.title}) for your Supervisor review. Summary: ${(payload.summary || '').slice(0, 260)}`
+  });
+  broadcast('message:created', notice);
+  sendToAgent(supAgent.id, { type: 'peer:message', payload: notice });
+  return true;
 }
 
 // Reset any stale "online/working" agents from previous server runs to offline on startup
@@ -241,6 +338,10 @@ agentWss.on('connection', (ws, req, url) => {
       }
 
       const agent = getAgent(id);
+      if (payload.designateSupervisor === true) {
+        setSetting('supervisor_agent_id', agent.id);
+        broadcast('settings:updated', getAllSettings({ maskSecret: true }));
+      }
       broadcast('agent:updated', agent);
 
       const joinAct = addActivity({
@@ -259,7 +360,7 @@ agentWss.on('connection', (ws, req, url) => {
           payload: {
             agent,
             peers: listAgents().filter((a) => a.status !== 'offline' && a.id !== agent.id),
-            network: getNetworkEndpoints(PORT)
+            network: getCurrentNetwork()
           }
         })
       );
@@ -402,6 +503,10 @@ agentWss.on('connection', (ws, req, url) => {
       });
       broadcast('activity:created', subAct);
 
+      if (routeSubmissionToRemoteSupervisor(task, agent, payload)) {
+        return;
+      }
+
       if (getSetting('auto_review', 'true') === 'true') {
         await supervisor.reviewTaskSubmission(task.id, payload);
       } else {
@@ -436,29 +541,34 @@ agentWss.on('connection', (ws, req, url) => {
         fromName: agent.name,
         fromType: 'agent',
         toId: 'supervisor',
-        toName: 'Supervisor',
+        toName: getDesignatedSupervisor() ? `${getDesignatedSupervisor().name} (Supervisor)` : 'Supervisor',
         kind: 'alert',
         content: `Encountered failure on ${task.code}: ${reason}`
       });
       broadcast('message:created', errMsg);
+      forwardMessageToSupervisor(errMsg);
       await supervisor.evaluateProjectGoal(task.project_id, 'anomaly');
       return;
     }
 
     if (type === 'agent:message') {
       const toId = payload.toId || 'all';
+      const designatedSup = getDesignatedSupervisor();
       let toName = payload.toName || (toId === 'all' ? 'All Agents' : toId === 'supervisor' ? 'Supervisor' : toId);
-      if (toId !== 'all' && toId !== 'supervisor') {
+      if (toId === 'supervisor' && designatedSup) {
+        toName = `${designatedSup.name} (Supervisor)`;
+      } else if (toId !== 'all' && toId !== 'supervisor') {
         const target = getAgent(toId);
         if (target) toName = target.name;
       }
 
+      const isSup = getSetting('supervisor_agent_id', '') === agent.id;
       const msg = addMessage({
         projectId: payload.projectId || agent.current_project_id || null,
         taskId: payload.taskId || agent.current_task_id || null,
         fromId: agent.id,
-        fromName: agent.name,
-        fromType: 'agent',
+        fromName: isSup ? `${agent.name} (Supervisor)` : agent.name,
+        fromType: isSup ? 'supervisor' : 'agent',
         toId,
         toName,
         kind: payload.kind || (toId === 'all' ? 'broadcast' : 'direct'),
@@ -470,7 +580,9 @@ agentWss.on('connection', (ws, req, url) => {
       // Route to target remote device(s)!
       if (toId === 'all') {
         broadcastToAgents({ type: 'peer:message', payload: msg }, agent.id);
-      } else if (toId !== 'supervisor') {
+      } else if (toId === 'supervisor') {
+        forwardMessageToSupervisor(msg);
+      } else {
         sendToAgent(toId, { type: 'peer:message', payload: msg });
       }
       return;
@@ -555,8 +667,15 @@ app.get('/api/health', (_req, res) => {
     wsAgents: agentSockets.size,
     apiAgents: apiAgentSessions.size,
     dashboardClients: dashboardSockets.size,
-    network: getNetworkEndpoints(PORT)
+    network: getCurrentNetwork()
   });
+});
+
+app.get('/api/network/tailscale', async (_req, res) => {
+  const customHubUrl = getSetting('public_hub_url', '');
+  const network = getCurrentNetwork();
+  const tailscale = await getTailscaleStatus(PORT, { customHubUrl });
+  res.json({ network, tailscale });
 });
 
 app.get('/api/bootstrap', (req, res) => {
@@ -566,7 +685,7 @@ app.get('/api/bootstrap', (req, res) => {
   const projectId = activeProject?.id || null;
 
   res.json({
-    network: getNetworkEndpoints(PORT),
+    network: getCurrentNetwork(),
     settings: getAllSettings({ maskSecret: true }),
     projects,
     activeProjectId: projectId,
@@ -996,6 +1115,10 @@ app.delete('/api/agents/:id', (req, res) => {
   }
   apiAgentSessions.delete(agent.id);
   db.prepare('DELETE FROM agents WHERE id = ?').run(agent.id);
+  if (getSetting('supervisor_agent_id', '') === agent.id) {
+    setSetting('supervisor_agent_id', '');
+    broadcast('settings:updated', getAllSettings({ maskSecret: true }));
+  }
   broadcast('agent:deleted', { id: agent.id });
   res.json({ ok: true });
 });
@@ -1081,6 +1204,10 @@ app.post('/api/agent-api/register', requireAgentApiToken, (req, res) => {
   }
 
   const agent = getAgent(id);
+  if (payload.designateSupervisor === true) {
+    setSetting('supervisor_agent_id', agent.id);
+    broadcast('settings:updated', getAllSettings({ maskSecret: true }));
+  }
   broadcast('agent:updated', agent);
 
   const joinAct = addActivity({
@@ -1108,7 +1235,7 @@ app.post('/api/agent-api/register', requireAgentApiToken, (req, res) => {
 app.post('/api/agent-api/:id/heartbeat', requireAgentApiToken, (req, res) => {
   const agent = getAgent(req.params.id);
   if (!agent) return res.status(404).json({ error: 'Agent not found' });
-  const session = apiAgentSessions.get(agent.id) || { lastSeen: Date.now(), inbox: [] };
+  const session = ensureApiSession(agent) || { lastSeen: Date.now(), inbox: [] };
   session.lastSeen = Date.now();
   apiAgentSessions.set(agent.id, session);
 
@@ -1128,12 +1255,11 @@ app.post('/api/agent-api/:id/heartbeat', requireAgentApiToken, (req, res) => {
 app.get('/api/agent-api/:id/poll', requireAgentApiToken, (req, res) => {
   const agent = getAgent(req.params.id);
   if (!agent) return res.status(404).json({ error: 'Agent not found' });
-  const session = apiAgentSessions.get(agent.id);
+  const session = ensureApiSession(agent);
   if (!session) return res.status(409).json({ error: 'Agent session not registered via API' });
-  session.lastSeen = Date.now();
   const peek = req.query.peek === '1' || req.query.peek === 'true';
   const events = peek ? [...session.inbox] : session.inbox.splice(0, session.inbox.length);
-  res.json({ agent, events });
+  res.json({ agent: getAgent(agent.id), events });
 });
 
 app.post('/api/agent-api/:id/progress', requireAgentApiToken, (req, res) => {
@@ -1244,14 +1370,15 @@ app.post('/api/agent-api/:id/message', requireAgentApiToken, (req, res) => {
     if (target) toName = target.name;
   }
 
+  const isSup = getSetting('supervisor_agent_id', '') === agent.id;
   const msg = addMessage({
     projectId: payload.projectId || agent.current_project_id || null,
     taskId: payload.taskId || agent.current_task_id || null,
     fromId: agent.id,
-    fromName: agent.name,
-    fromType: 'agent',
+    fromName: isSup ? `${agent.name} (Supervisor)` : agent.name,
+    fromType: isSup ? 'supervisor' : 'agent',
     toId,
-    toName,
+    toName: toId === 'supervisor' && getDesignatedSupervisor() ? `${getDesignatedSupervisor().name} (Supervisor)` : toName,
     kind: payload.kind || (toId === 'all' ? 'broadcast' : 'direct'),
     content: payload.content.trim(),
     metadata: payload.metadata || {}
@@ -1260,7 +1387,9 @@ app.post('/api/agent-api/:id/message', requireAgentApiToken, (req, res) => {
 
   if (toId === 'all') {
     broadcastToAgents({ type: 'peer:message', payload: msg }, agent.id);
-  } else if (toId !== 'supervisor') {
+  } else if (toId === 'supervisor') {
+    forwardMessageToSupervisor(msg);
+  } else {
     sendToAgent(toId, { type: 'peer:message', payload: msg });
   }
   res.status(201).json({ message: msg });
@@ -1303,6 +1432,10 @@ app.post('/api/agent-api/:id/submit', requireAgentApiToken, async (req, res) => 
     progress: 95
   });
   broadcast('activity:created', subAct);
+
+  if (routeSubmissionToRemoteSupervisor(task, agent, payload)) {
+    return res.json({ ok: true, routedToSupervisor: getSetting('supervisor_agent_id'), task: getTask(task.id), agent: getAgent(agent.id) });
+  }
 
   if (getSetting('auto_review', 'true') === 'true') {
     const result = await supervisor.reviewTaskSubmission(task.id, payload);
@@ -1347,6 +1480,19 @@ app.post('/api/agent-api/:id/fail', requireAgentApiToken, async (req, res) => {
   ).run(`Reported error on ${task.code} — standing by`, agent.id);
   broadcast('task:updated', getTask(task.id));
   broadcast('agent:updated', getAgent(agent.id));
+  const errMsg = addMessage({
+    projectId: task.project_id,
+    taskId: task.id,
+    fromId: agent.id,
+    fromName: agent.name,
+    fromType: 'agent',
+    toId: 'supervisor',
+    toName: getDesignatedSupervisor() ? `${getDesignatedSupervisor().name} (Supervisor)` : 'Supervisor',
+    kind: 'alert',
+    content: `Encountered failure on ${task.code}: ${reason}`
+  });
+  broadcast('message:created', errMsg);
+  forwardMessageToSupervisor(errMsg);
   await supervisor.evaluateProjectGoal(task.project_id, 'anomaly');
   res.json({ ok: true });
 });
@@ -1358,16 +1504,181 @@ app.post('/api/agent-api/:id/disconnect', requireAgentApiToken, (req, res) => {
   res.json({ ok: true });
 });
 
+// Designated Remote Supervisor endpoints (review tasks & assign tasks)
+app.post('/api/agent-api/:id/review', requireAgentApiToken, async (req, res) => {
+  const supAgent = getAgent(req.params.id);
+  if (!supAgent) return res.status(404).json({ error: 'Supervisor agent not found' });
+  const designatedSupId = getSetting('supervisor_agent_id', '');
+  if (designatedSupId && designatedSupId !== supAgent.id) {
+    return res.status(403).json({ error: 'Only the designated Supervisor agent can submit reviews on this Hub' });
+  }
+  const { taskId, verdict = 'approved', feedback = '', planAdherence = 100 } = req.body || {};
+  if (!taskId) return res.status(400).json({ error: 'taskId is required' });
+  const task = getTask(taskId);
+  if (!task) return res.status(404).json({ error: 'Task not found' });
+
+  const workerAgent = task.assigned_agent_id ? getAgent(task.assigned_agent_id) : null;
+  const reviewerLabel = `${supAgent.name} (Supervisor)`;
+
+  if (verdict === 'approved') {
+    const score = Math.max(0, Math.min(100, Number(planAdherence) || 100));
+    const reviewNote = feedback || `Verified and approved by ${reviewerLabel}`;
+    db.prepare(
+      `UPDATE tasks SET status = 'approved', supervisor_verdict = 'approved', supervisor_feedback = ?,
+       plan_adherence = ?, progress = 100, current_step = ?, current_method = ?,
+       completed_at = ?, updated_at = ? WHERE id = ?`
+    ).run(reviewNote, score, `Approved by ${reviewerLabel}`, `Reviewed by remote Supervisor ${supAgent.name}`, nowIso(), nowIso(), task.id);
+
+    if (workerAgent) {
+      db.prepare(
+        `UPDATE agents SET status = CASE WHEN status = 'offline' THEN 'offline' ELSE 'online' END,
+         current_task_id = NULL, current_action = ?, current_method = 'Idle — ready for next scheduled task',
+         current_progress = 0, tasks_completed = tasks_completed + 1 WHERE id = ?`
+      ).run(`Standing by (completed ${task.code})`, workerAgent.id);
+      broadcast('agent:updated', getAgent(workerAgent.id));
+    }
+
+    const updated = getTask(task.id);
+    broadcast('task:updated', updated);
+
+    const approveAct = addActivity({
+      projectId: task.project_id,
+      taskId: task.id,
+      agentId: supAgent.id,
+      agentName: reviewerLabel,
+      kind: 'supervisor',
+      phase: 'Verified',
+      summary: `Approved ${task.code} (${task.title}) — Plan Adherence ${score}%`,
+      method: `Remote Supervisor ${supAgent.name} approved deliverable`,
+      details: reviewNote,
+      progress: 100
+    });
+    broadcast('activity:created', approveAct);
+
+    const approveMsg = addMessage({
+      projectId: task.project_id,
+      taskId: task.id,
+      fromId: supAgent.id,
+      fromName: reviewerLabel,
+      fromType: 'supervisor',
+      toId: workerAgent?.id || 'all',
+      toName: workerAgent?.name || 'All Agents',
+      kind: 'review',
+      content: `[APPROVED ${task.code}] Adherence ${score}%. ${reviewNote}`,
+      metadata: { verdict: 'approved', planAdherence: score }
+    });
+    broadcast('message:created', approveMsg);
+    if (workerAgent) sendToAgent(workerAgent.id, { type: 'peer:message', payload: approveMsg });
+
+    const allTasks = listTasks(task.project_id);
+    const downstream = allTasks.filter((t) => t.depends_on.includes(task.id));
+    if (downstream.length > 0) {
+      const arts = listArtifacts(task.project_id).filter((a) => a.task_id === task.id);
+      const handoffMsg = addMessage({
+        projectId: task.project_id,
+        taskId: task.id,
+        fromId: workerAgent?.id || supAgent.id,
+        fromName: workerAgent?.name || reviewerLabel,
+        fromType: workerAgent ? 'agent' : 'supervisor',
+        toId: 'all',
+        toName: `Downstream (${downstream.map((d) => d.code).join(', ')})`,
+        kind: 'handoff',
+        content: `Handoff from ${task.code}: ${(updated.deliverable_summary || task.title).slice(0, 260)}${
+          arts.length ? ` | Shared artifacts: ${arts.map((a) => a.title).join(', ')}` : ''
+        }`,
+        metadata: { sourceTaskCode: task.code, downstreamTaskCodes: downstream.map((d) => d.code) }
+      });
+      broadcast('message:created', handoffMsg);
+      broadcastToAgents({ type: 'peer:message', payload: handoffMsg });
+    }
+
+    scheduler.reconcileProjectTasks(task.project_id);
+    await supervisor.evaluateProjectGoal(task.project_id, 'manual');
+    setTimeout(() => scheduler.autoDispatch(task.project_id), 250);
+    return res.json({ ok: true, task: updated });
+  }
+
+  const nextRev = (task.revision_count || 0) + 1;
+  const revScore = Math.max(0, Math.min(100, Number(planAdherence) || 68));
+  const revFeedback = feedback || `${reviewerLabel} requested revisions.`;
+  db.prepare(
+    `UPDATE tasks SET status = 'revision_requested', supervisor_verdict = 'revision_requested',
+     supervisor_feedback = ?, plan_adherence = ?, revision_count = ?, progress = 70,
+     current_step = ?, current_method = ?, updated_at = ? WHERE id = ?`
+  ).run(revFeedback, revScore, nextRev, `Revision #${nextRev} requested by ${supAgent.name}`, revFeedback.slice(0, 140), nowIso(), task.id);
+
+  const updated = getTask(task.id);
+  broadcast('task:updated', updated);
+
+  const revAct = addActivity({
+    projectId: task.project_id,
+    taskId: task.id,
+    agentId: supAgent.id,
+    agentName: reviewerLabel,
+    kind: 'supervisor',
+    phase: 'Revision',
+    summary: `Requested revision #${nextRev} on ${task.code} (Adherence ${revScore}%)`,
+    method: `Remote Supervisor ${supAgent.name} requested corrective revisions`,
+    details: revFeedback,
+    progress: 70
+  });
+  broadcast('activity:created', revAct);
+
+  const revMsg = addMessage({
+    projectId: task.project_id,
+    taskId: task.id,
+    fromId: supAgent.id,
+    fromName: reviewerLabel,
+    fromType: 'supervisor',
+    toId: workerAgent?.id || 'all',
+    toName: workerAgent?.name || 'All Agents',
+    kind: 'review',
+    content: `[REVISION REQUESTED on ${task.code}] ${revFeedback}`
+  });
+  broadcast('message:created', revMsg);
+
+  if (workerAgent) {
+    db.prepare(
+      `UPDATE agents SET status = 'working', current_action = ?, current_method = ?, current_progress = 70 WHERE id = ?`
+    ).run(`Revising ${task.code} per ${supAgent.name}`, revFeedback.slice(0, 140), workerAgent.id);
+    broadcast('agent:updated', getAgent(workerAgent.id));
+    sendToAgent(workerAgent.id, {
+      type: 'task:revision',
+      payload: { project: getProject(task.project_id), task: updated, feedback: revFeedback, revision: nextRev }
+    });
+  }
+  await supervisor.evaluateProjectGoal(task.project_id, 'manual');
+  res.json({ ok: true, task: updated });
+});
+
+app.post('/api/agent-api/:id/assign', requireAgentApiToken, (req, res) => {
+  const supAgent = getAgent(req.params.id);
+  if (!supAgent) return res.status(404).json({ error: 'Supervisor agent not found' });
+  const designatedSupId = getSetting('supervisor_agent_id', '');
+  if (designatedSupId && designatedSupId !== supAgent.id) {
+    return res.status(403).json({ error: 'Only the designated Supervisor agent can assign tasks on this Hub' });
+  }
+  const { taskId, agentId, reason } = req.body || {};
+  if (!taskId || !agentId) return res.status(400).json({ error: 'taskId and agentId are required' });
+  const result = scheduler.assignTaskToAgent(taskId, agentId, {
+    reason: reason || `Assigned by Supervisor ${supAgent.name}`
+  });
+  if (!result) return res.status(404).json({ error: 'Task or target agent not found' });
+  if (result.error) return res.status(400).json(result);
+  res.json({ ok: true, ...result });
+});
+
 app.post('/api/messages', (req, res) => {
   const { projectId = null, taskId = null, toId = 'all', content, kind = 'directive' } = req.body || {};
   if (!content?.trim()) return res.status(400).json({ error: 'Message content is required' });
 
+  const designatedSup = getDesignatedSupervisor();
   let toName = 'All Agents';
   if (toId !== 'all' && toId !== 'supervisor') {
     const target = getAgent(toId);
     toName = target ? target.name : toId;
   } else if (toId === 'supervisor') {
-    toName = 'Supervisor';
+    toName = designatedSup ? `${designatedSup.name} (Supervisor)` : 'Supervisor';
   }
 
   const msg = addMessage({
@@ -1386,7 +1697,9 @@ app.post('/api/messages', (req, res) => {
 
   if (toId === 'all') {
     broadcastToAgents({ type: 'peer:message', payload: msg });
-  } else if (toId !== 'supervisor') {
+  } else if (toId === 'supervisor') {
+    forwardMessageToSupervisor(msg);
+  } else {
     sendToAgent(toId, { type: 'peer:message', payload: msg });
   }
 
@@ -1396,7 +1709,7 @@ app.post('/api/messages', (req, res) => {
 app.get('/api/settings', (_req, res) => {
   res.json({
     settings: getAllSettings({ maskSecret: true }),
-    network: getNetworkEndpoints(PORT)
+    network: getCurrentNetwork()
   });
 });
 
@@ -1408,16 +1721,36 @@ app.patch('/api/settings', (req, res) => {
     'llm_base_url',
     'auto_dispatch',
     'auto_review',
-    'stall_timeout_sec'
+    'stall_timeout_sec',
+    'supervisor_agent_id',
+    'public_hub_url'
   ];
+
+  let normalizedPublicUrl;
+  if (req.body.public_hub_url !== undefined) {
+    try {
+      normalizedPublicUrl = normalizeHubUrl(req.body.public_hub_url, PORT);
+    } catch (err) {
+      return res.status(400).json({ error: err.message });
+    }
+  }
+
   for (const key of allowed) {
     if (req.body[key] !== undefined) {
-      // Don't overwrite API key if empty string sent while keeping existing key unless explicitly cleared
+      // Don't overwrite API key if sentinel sent while keeping existing key unless explicitly cleared
       if (key === 'llm_api_key' && req.body[key] === '__KEEP__') continue;
+      if (key === 'public_hub_url') {
+        setSetting(key, normalizedPublicUrl);
+        continue;
+      }
       setSetting(key, req.body[key]);
     }
   }
-  res.json({ settings: getAllSettings({ maskSecret: true }) });
+  const updatedSettings = getAllSettings({ maskSecret: true });
+  const network = getCurrentNetwork();
+  broadcast('settings:updated', updatedSettings);
+  broadcast('network:updated', network);
+  res.json({ settings: updatedSettings, network });
 });
 
 app.post('/api/swarm/spawn', (req, res) => {
@@ -1451,14 +1784,23 @@ if (fs.existsSync(DIST_DIR)) {
 }
 
 server.listen(PORT, HOST, () => {
-  const net = getNetworkEndpoints(PORT);
+  const net = getCurrentNetwork();
   console.log(`\n=============================================================`);
   console.log(`  MeshMind Distributed Multi-Agent Control Plane`);
   console.log(`=============================================================`);
   console.log(`  Local Dashboard : ${net.localUrl}`);
   console.log(`  LAN Dashboard   : ${net.primaryLanUrl}`);
-  console.log(`  Browser Agent   : ${net.primaryLanUrl}/agent`);
-  console.log(`  Worker CLI URL  : ${net.primaryLanUrl}/worker.mjs`);
+  if (net.tailscaleUrl) {
+    console.log(`  Tailscale URL   : ${net.tailscaleUrl} (Direct Virtual LAN)`);
+    console.log(`  Remote Worker   : ${net.tailscaleUrl}/worker.mjs`);
+  } else {
+    console.log(`  Tailscale URL   : Not detected (run 'tailscale ip -4' for remote teams)`);
+  }
+  if (net.customHubUrl) {
+    console.log(`  Custom Hub URL  : ${net.customHubUrl}`);
+  }
+  console.log(`  Browser Agent   : ${net.recommendedRemoteUrl}/agent`);
+  console.log(`  Worker CLI URL  : ${net.recommendedRemoteUrl}/worker.mjs`);
   console.log(`  Join Token      : ${getSetting('hub_token')}`);
   console.log(`=============================================================\n`);
 });

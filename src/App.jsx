@@ -171,6 +171,10 @@ export default function App() {
           if (data.project_id === currProjectId) {
             setAudits((prev) => [data, ...prev.slice(0, 29)]);
           }
+        } else if (event === 'settings:updated') {
+          setSettings(data || {});
+        } else if (event === 'network:updated') {
+          setNetwork(data);
         }
       };
     }
@@ -323,6 +327,7 @@ export default function App() {
               tasks={tasks}
               activities={activities}
               artifacts={artifacts}
+              settings={settings}
               selectedAgentId={selectedAgentId}
               onSelectAgent={setSelectedAgentId}
               onNavigate={setActiveTab}
@@ -336,6 +341,7 @@ export default function App() {
               messages={messages}
               agents={agents}
               tasks={tasks}
+              settings={settings}
               onToast={showToast}
             />
           )}
@@ -345,6 +351,8 @@ export default function App() {
               network={network}
               settings={settings}
               localWorkers={localWorkers}
+              onSettingsUpdated={setSettings}
+              onNetworkUpdated={setNetwork}
               onSpawnDemoSwarm={handleSpawnDemoSwarm}
               onStopDemoSwarm={handleStopDemoSwarm}
               spawningSwarm={spawningSwarm}
@@ -365,7 +373,12 @@ export default function App() {
         open={showSettings}
         onClose={() => setShowSettings(false)}
         settings={settings}
-        onUpdated={setSettings}
+        network={network}
+        agents={agents}
+        onUpdated={(nextSettings, nextNetwork) => {
+          setSettings(nextSettings);
+          if (nextNetwork) setNetwork(nextNetwork);
+        }}
         onToast={showToast}
       />
 

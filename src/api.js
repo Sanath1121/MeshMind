@@ -16,7 +16,29 @@ export function getDashboardWsUrl() {
   return `${proto}//${window.location.host}/ws/dashboard`;
 }
 
-export function getAgentWsUrl(token) {
+export function normalizeClientHubUrl(rawUrl, defaultPort = 4800) {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return '';
+  const hasScheme = /^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(trimmed);
+  try {
+    const parsed = new URL(hasScheme ? trimmed : `http://${trimmed}`);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    if (!hasScheme && !parsed.port && defaultPort) {
+      parsed.port = String(defaultPort);
+    }
+    const pathname = parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.protocol}//${parsed.host}${pathname}`;
+  } catch {
+    return '';
+  }
+}
+
+export function getAgentWsUrl(token, hubUrl = '') {
+  const normalized = normalizeClientHubUrl(hubUrl);
+  if (normalized) {
+    const wsBase = normalized.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
+    return `${wsBase}/ws/agent?token=${encodeURIComponent(token || '')}`;
+  }
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   return `${proto}//${window.location.host}/ws/agent?token=${encodeURIComponent(token || '')}`;
 }

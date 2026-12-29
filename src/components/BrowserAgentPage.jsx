@@ -17,7 +17,9 @@ import { getAgentWsUrl, formatTime } from '../api.js';
 export default function BrowserAgentPage() {
   const params = new URLSearchParams(window.location.search);
   const defaultToken = params.get('token') || '';
+  const defaultHub = params.get('hub') || window.location.origin;
 
+  const [hubUrl, setHubUrl] = useState(defaultHub);
   const [token, setToken] = useState(defaultToken);
   const [name, setName] = useState(() => `Browser-Agent-${Math.floor(100 + Math.random() * 900)}`);
   const [role, setRole] = useState('Cross-Device Browser Agent');
@@ -65,7 +67,7 @@ export default function BrowserAgentPage() {
     setErrorMsg('');
     disconnect();
 
-    const ws = new WebSocket(getAgentWsUrl(token));
+    const ws = new WebSocket(getAgentWsUrl(token, hubUrl));
     wsRef.current = ws;
 
     ws.onopen = () => {
@@ -320,6 +322,18 @@ export default function BrowserAgentPage() {
                 value={skills}
                 onChange={(e) => setSkills(e.target.value)}
                 className="w-full px-3 py-2 rounded-lg bg-[#090b10] border border-slate-700 text-xs text-white outline-none focus:border-cyan-500"
+              />
+            </div>
+            <div>
+              <label className="text-xs text-slate-400 block mb-1">
+                Hub Address (LAN or Tailscale <code>100.x.y.z:4800</code>)
+              </label>
+              <input
+                value={hubUrl}
+                onChange={(e) => setHubUrl(e.target.value)}
+                placeholder="http://100.88.12.5:4800"
+                required
+                className="w-full px-3 py-2 rounded-lg bg-[#090b10] border border-slate-700 text-xs font-mono text-cyan-300 outline-none focus:border-cyan-500"
               />
             </div>
             <div>

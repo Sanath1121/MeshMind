@@ -219,8 +219,13 @@ export function createScheduler({ broadcast, sendToAgent, isAgentConnected }) {
         .sort((a, b) => (PRIORITY_WEIGHT[b.priority] || 2) - (PRIORITY_WEIGHT[a.priority] || 2));
 
       for (const task of readyTasks) {
+        const supervisorAgentId = getSetting('supervisor_agent_id', '');
         const idleAgents = listAgents().filter(
-          (a) => a.status === 'online' && !a.current_task_id && isAgentConnected(a.id)
+          (a) =>
+            a.status === 'online' &&
+            !a.current_task_id &&
+            isAgentConnected(a.id) &&
+            (!supervisorAgentId || a.id !== supervisorAgentId)
         );
         if (idleAgents.length === 0) break;
 

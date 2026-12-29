@@ -190,6 +190,22 @@ export default function Sidebar({
             {workingCount}/{onlineCount} busy
           </span>
         </div>
+        {network?.tailscaleUrl && (
+          <div
+            className="text-[10px] font-mono text-emerald-400 truncate"
+            title={`Tailscale Virtual LAN: ${network.tailscaleUrl}`}
+          >
+            TS: {network.tailscaleUrl.replace(/^https?:\/\//, '')}
+          </div>
+        )}
+        {!network?.tailscaleUrl && network?.customHubUrl && (
+          <div
+            className="text-[10px] font-mono text-cyan-400 truncate"
+            title={`Remote Hub URL: ${network.customHubUrl}`}
+          >
+            HUB: {network.customHubUrl.replace(/^https?:\/\//, '')}
+          </div>
+        )}
         {network?.primaryLanUrl && (
           <div className="text-[10px] font-mono text-slate-500 truncate" title={network.primaryLanUrl}>
             LAN: {network.primaryLanUrl.replace(/^http:\/\//, '')}

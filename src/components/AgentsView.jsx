@@ -20,6 +20,7 @@ export default function AgentsView({
   tasks,
   activities,
   artifacts,
+  settings = {},
   selectedAgentId,
   onSelectAgent,
   onNavigate,
@@ -128,7 +129,14 @@ export default function AgentsView({
                         <TypeIcon className="w-4 h-4 text-cyan-400" />
                       </div>
                       <div className="min-w-0">
-                        <div className="text-sm font-semibold text-white truncate">{agent.name}</div>
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="text-sm font-semibold text-white truncate">{agent.name}</span>
+                          {settings?.supervisor_agent_id === agent.id && (
+                            <span className="text-[9px] font-mono uppercase px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-300 border border-violet-500/40 shrink-0">
+                              SUPERVISOR
+                            </span>
+                          )}
+                        </div>
                         <div className="text-[11px] text-slate-400 truncate">{agent.role}</div>
                       </div>
                     </div>
